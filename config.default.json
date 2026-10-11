@@ -1,0 +1,18 @@
+{
+  "ssh_host": "",
+  "ssh_user": "",
+  "codex_remote_port": "",
+  "codex_enabled": false,
+  "direct_ssh": true,
+  "bind_address": "0.0.0.0",
+  "ydrive_enabled": false,
+  "ydrive_letter": "Y",
+  "ydrive_remote_path": "/mnt/local/home/USER",
+  "ydrive_probe": "",
+  "abc_exe": "",
+  "cursor_ssh_enabled": true,
+  "profile": "auto",
+  "lab_services_enabled": false,
+  "need_campus_with_chatgpt": false,
+  "chatgpt_desktop_enabled": true
+}

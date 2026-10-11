@@ -1,0 +1,15 @@
+{
+  "ssh_host": "lf2",
+  "remote_port": 17990,
+  "proxy_url": "auto",
+  "bind_address": "0.0.0.0",
+  "direct_ssh": true,
+  "primary_probe": "chatgpt",
+  "probe_urls": {
+    "chatgpt": "https://chatgpt.com/backend-api/codex/models",
+    "api": "https://api.openai.com/v1/models"
+  },
+  "interval_seconds": 30,
+  "probe_timeout_seconds": 8,
+  "extra_proxy_ports": []
+}
