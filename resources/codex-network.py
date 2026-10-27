@@ -41,6 +41,10 @@ def load_config(path):
     cfg = json.loads(Path(path).read_text(encoding='utf-8-sig'))
     if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.-]*', cfg['ssh_host']):
         raise ValueError('ssh_host must be an existing SSH alias or hostname')
+    cfg.setdefault('ssh_user', '')
+    if not isinstance(cfg['ssh_user'], str) or (cfg['ssh_user'] and not re.fullmatch(
+            r'[A-Za-z0-9_][A-Za-z0-9_.@-]*\$?', cfg['ssh_user'])):
+        raise ValueError('ssh_user must be a valid SSH login name')
     port = cfg['remote_port']
     if type(port) is not int or not 1024 < port < 65536:
         raise ValueError('remote_port must be between 1025 and 65535')
@@ -199,6 +203,8 @@ def ssh_args(cfg, *, tunnel=False):
             '-o', 'BindAddress=' + cfg['bind_address']]
     if cfg.get('direct_ssh', True):
         args += ['-o', 'ProxyCommand=none', '-o', 'ProxyJump=none']
+    if cfg.get('ssh_user'):
+        args += ['-l', cfg['ssh_user']]
     if tunnel:
         args += ['-N', '-o', 'ClearAllForwardings=no', '-o', 'ExitOnForwardFailure=yes']
     else:
@@ -239,6 +245,23 @@ def probe_remote(cfg, proxy):
     for index, name in enumerate(cfg['probe_urls']):
         results[name] = records.get(index, probe_result(1, 0))
     return results
+
+
+def remote_runtime(cfg, proxy):
+    """Only aggregate process counts are returned; authentication files are never read."""
+    script = (ROOT / 'tools/codex-network-diagnose.py').read_text(encoding='utf-8')
+    remote_proxy = f'{urlsplit(proxy).scheme}://127.0.0.1:{cfg["remote_port"]}'
+    try:
+        output = ssh_command(cfg, shlex.join(['python3', '-', remote_proxy]), input_text=script, timeout=15)
+        for line in output.splitlines():
+            if line.startswith('CNRUNTIME '):
+                data = json.loads(line[len('CNRUNTIME '):])
+                fields = ('codex_processes', 'matching_proxy', 'needs_restart', 'unreadable')
+                if all(type(data.get(key)) is int and data[key] >= 0 for key in fields):
+                    return {key: data[key] for key in fields}
+    except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired):
+        pass
+    return {'unavailable': True}
 
 
 class Store:
@@ -312,7 +335,7 @@ def describe(results):
 
 def watch(cfg, store):
     with watch_lock(store):
-        token = uuid.uuid4().hex
+        token = os.environ.pop('CODEX_NETWORK_LAUNCH_TOKEN', '') or uuid.uuid4().hex
         store.stop.unlink(missing_ok=True)
         tunnel = None
         selected = None
@@ -369,10 +392,11 @@ def watch(cfg, store):
                     if installed_scheme != parsed.scheme:
                         install_remote(cfg, selected)
                         installed_scheme = parsed.scheme
+                    runtime = remote_runtime(cfg, selected)
                     status = 'healthy' if all(p['usable'] for p in remote.values()) else 'degraded'
                     store.write(status=status, watcher_pid=os.getpid(), token=token, tunnel_pid=tunnel.pid,
                                 proxy=selected, remote_proxy=f'{parsed.scheme}://127.0.0.1:{cfg["remote_port"]}',
-                                local_probes=local, remote_probes=remote,
+                                local_probes=local, remote_probes=remote, runtime=runtime,
                                 note=('HTTPS transport probes passed; these checks do not run Codex inference.'
                                       if status == 'healthy' else
                                       'Some anonymous probes failed (403/407/429/5xx); this does not alone prove signed-in Codex fails.'))
@@ -449,15 +473,22 @@ def start_background(cfg, config_path, store, *, restart=False):
             print(json.dumps(state, ensure_ascii=False, indent=2))
             return state_exit(state.get('status'))
     cmd = watchdog_command(config_path)
+    env = os.environ.copy()
+    launch_token = uuid.uuid4().hex
+    env['CODEX_NETWORK_LAUNCH_TOKEN'] = launch_token
+    if getattr(sys, 'frozen', False):
+        # A onefile child must own its extraction directory after the GUI exits.
+        env['PYINSTALLER_RESET_ENVIRONMENT'] = '1'
     child = subprocess.Popen(cmd,
                              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                             creationflags=CREATE_FLAGS)
+                             creationflags=CREATE_FLAGS, env=env)
     print(f'Watchdog started (PID {child.pid}). Status/logs: {store.path}')
     # Give the first cycle time to produce a concrete health result.
     for _ in range(55):
         time.sleep(1)
         state = store.read()
-        if state.get('watcher_pid') == child.pid and state.get('status') in ('healthy', 'degraded', 'error'):
+        # In a fresh onefile instance Popen.pid is the bootloader, not Python's PID.
+        if state.get('token') == launch_token and state.get('status') in ('healthy', 'degraded', 'error'):
             print(json.dumps(state, ensure_ascii=False, indent=2))
             return state_exit(state['status'])
         if child.poll() is not None:
@@ -543,13 +574,18 @@ def tracked_config(cfg, config_path):
         raise ValueError('Invalid port in network identity index')
     if not re.fullmatch(r'[A-Fa-f0-9:.]+', saved['bind_address']):
         raise ValueError('Invalid bind address in network identity index')
-    return {**cfg, **{key: saved[key] for key in ('ssh_host', 'remote_port', 'bind_address', 'direct_ssh')}}
+    user = saved.get('ssh_user', cfg.get('ssh_user', ''))
+    if not isinstance(user, str) or (user and not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@-]*\$?', user)):
+        raise ValueError('Invalid SSH user in network identity index')
+    return {**cfg, **{key: saved[key] for key in ('ssh_host', 'remote_port', 'bind_address', 'direct_ssh')},
+            'ssh_user': user}
 
 
 def remember_config(cfg, config_path):
     path = tracking_path(config_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     values = {key: cfg[key] for key in ('ssh_host', 'remote_port', 'bind_address', 'direct_ssh')}
+    values['ssh_user'] = cfg.get('ssh_user', '')
     temp = path.with_suffix('.tmp')
     temp.write_text(json.dumps(values), encoding='utf-8')
     temp.replace(path)
@@ -603,6 +639,9 @@ def main(argv=None):
         print('Local ' + describe(results))
         print('SSH: ' + (ssh_command(cfg, 'printf SSH_OK') or 'no result'))
         print('Remote dedicated port: ' + str(cfg['remote_port']))
+        print('Remote process environment: ' + json.dumps(remote_runtime(cfg, proxy)))
+        print('Sign-in on the server: . ~/.config/codex-network/env.sh; codex login --device-auth')
+        print('Browser sign-in requires a separate local callback forward: ssh -L 1455:localhost:1455 <host>')
         if watchdog_running(store):
             state = store.read()
             active = normalize_proxy(state.get('proxy'))

@@ -11,6 +11,14 @@ def sshfs_installed() -> bool:
 
 def drive_status(letter: str) -> dict:
     letter = letter.rstrip(":").upper()
+    try:
+        from .win32_net import get_drive_provider
+        prov = get_drive_provider(letter)
+        if prov:
+            return {"status": "ok", "detail": prov}
+        return {"status": "off", "detail": f"{letter} 盘未挂载"}
+    except Exception:
+        pass
     r = run(
         [
             "powershell",
@@ -23,7 +31,7 @@ def drive_status(letter: str) -> dict:
     )
     provider = (r.stdout or "").strip()
     if not provider:
-        return {"status": "off", "detail": f"{letter}: 未挂载"}
+        return {"status": "off", "detail": f"{letter} 盘未挂载"}
     return {"status": "ok", "detail": provider}
 
 

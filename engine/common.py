@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 from pathlib import Path
+from .check_round import current_round
 
 APP_DIR = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData/Local"))) / "NetRepairToolkit"
 CONFIG_PATH = APP_DIR / "config.json"
@@ -26,6 +27,7 @@ DEFAULT_CONFIG = {
     "abc_exe": "",
     "cursor_ssh_enabled": True,
     "profile": "auto",
+    "antigravity_enabled": True,
 }
 
 PREFERRED_SSH_ALIASES = ("lf2", "lflab2", "lflab")
@@ -65,20 +67,42 @@ def run(
     input_text: str | None = None,
 ) -> subprocess.CompletedProcess[str]:
     # Binary stdin keeps LF intact; Windows text mode would turn it into CRLF and break remote bash.
-    result = subprocess.run(
-        cmd,
-        capture_output=True,
-        timeout=timeout,
-        env=env,
-        input=input_text.encode("utf-8") if input_text is not None else None,
-        creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
-    )
+    try:
+        result = subprocess.run(
+            cmd,
+            capture_output=True,
+            timeout=timeout,
+            env=env,
+            input=input_text.encode("utf-8") if input_text is not None else None,
+            creationflags=subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0,
+        )
+    except subprocess.TimeoutExpired:
+        # A hung probe must read as one failed check, not abort the whole diagnostic round.
+        return subprocess.CompletedProcess(cmd, 124, "", f"timeout {timeout}s")
     return subprocess.CompletedProcess(
         result.args,
         result.returncode,
         result.stdout.decode("utf-8", errors="replace"),
         result.stderr.decode("utf-8", errors="replace"),
     )
+
+
+def process_table(timeout: int = 10) -> subprocess.CompletedProcess[str]:
+    """Share one read-only tasklist collection inside a diagnostic round."""
+    def collect():
+        try:
+            from .win32_net import get_process_names
+            names = get_process_names()
+        except Exception:
+            pass
+        else:
+            lines = ['"' + name.replace('"', '""') + '","' + str(pid) + '"'
+                     for pid, name in names.items()]
+            return subprocess.CompletedProcess(["Toolhelp"], 0, "\n".join(lines), "")
+        return run(["tasklist", "/FO", "CSV", "/NH"], timeout=timeout)
+
+    round_state = current_round()
+    return collect() if round_state is None else round_state.cached("process_table", collect)
 
 
 def port_is_auto(value) -> bool:

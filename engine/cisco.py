@@ -8,6 +8,7 @@ import subprocess
 from pathlib import Path
 
 from .common import run
+from .check_round import round_cached
 
 LAB_BIND_PATH = Path.home() / ".ssh" / "lab_bind.conf"
 CURSOR_SSH_CONFIG = Path.home() / ".ssh" / "cursor_nrt.conf"
@@ -45,7 +46,13 @@ VPNUI_CANDIDATES = (
 )
 
 
+@round_cached
 def cisco_status() -> dict:
+    try:
+        from .win32_net import get_cisco_status
+        return get_cisco_status()
+    except Exception:
+        pass
     result = run(["powershell", "-NoProfile", "-Command", _PS], timeout=15)
     text = (result.stdout or "").strip()
     if not text or text == "NONE" or "STATUS=" not in text:

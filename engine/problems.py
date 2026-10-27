@@ -8,18 +8,20 @@ BROKEN = {"err", "off", "warn"}
 ACTION_STATUSES = {"need_action", "check_suggested", "awaiting_user", "blocked", "unchecked"}
 
 PROBLEMS = (
-    ("cafe", "网页登录 / 访客 Wi-Fi"),
-    ("abc_gpt", "FastABC 与 ChatGPT"),
-    ("dorm_vpn", "校园 VPN 与代理同时使用"),
-    ("cursor_ssh", "SSH / Cursor 远程连接"),
-    ("codex", "服务器 Codex"),
-    ("ydrive", "Y 盘"),
+    ("cafe", "访客 Wi-Fi 登录"),
+    ("ecnu_portal", "校园网登录与直连"),
+    ("abc_gpt", "ChatGPT 代理"),
+    ("antigravity", "Antigravity 代理"),
+    ("dorm_vpn", "校园 VPN 与代理"),
+    ("cursor_ssh", "SSH 与 Cursor 连接"),
+    ("codex", "Codex 隧道"),
+    ("ydrive", "Y 盘挂载"),
 )
 LABELS = dict(PROBLEMS)
 
 PLANS = {
     "cafe": {
-        "button": "处理网页登录",
+        "button": "修复",
         "confirm": True,
         "requires_admin": True,
         "effects": [
@@ -32,8 +34,18 @@ PLANS = {
             "你仍需在浏览器里完成验证",
         ],
     },
+    "ecnu_portal": {
+        "button": "修复",
+        "confirm": False,
+        "requires_admin": False,
+        "effects": [
+            "将 *.ecnu.edu.cn 与 202.120.* 添加至系统代理与 WinHTTP 绕过名单",
+            "刷新系统 DNS 缓存",
+            "在浏览器中自动打开华东师大官方登录页（https://byyt.ecnu.edu.cn/home/）",
+        ],
+    },
     "abc_gpt": {
-        "button": "修复此问题",
+        "button": "修复",
         "confirm": True,
         "requires_admin": True,
         "effects": [
@@ -42,8 +54,19 @@ PLANS = {
             "可能请求管理员权限，以便 ChatGPT 桌面版走系统代理",
         ],
     },
+    "antigravity": {
+        "button": "修复",
+        "confirm": True,
+        "requires_admin": True,
+        "effects": [
+            "检查并启动 FastABC",
+            "配置 Antigravity / 命令行所需的 HTTP_PROXY 与 HTTPS_PROXY 环境变量",
+            "同步系统代理，确保 Google AI 端点可达",
+            "测试与 Google 官方 AI 服务 (generativelanguage.googleapis.com) 连通性",
+        ],
+    },
     "dorm_vpn": {
-        "button": "修复此问题",
+        "button": "修复",
         "confirm": True,
         "requires_admin": True,
         "effects": [
@@ -53,7 +76,7 @@ PLANS = {
         ],
     },
     "cursor_ssh": {
-        "button": "修复此问题",
+        "button": "修复",
         "confirm": True,
         "requires_admin": False,
         "effects": [
@@ -62,16 +85,18 @@ PLANS = {
         ],
     },
     "codex": {
-        "button": "修复此问题",
+        "button": "修复",
         "confirm": True,
         "requires_admin": False,
         "effects": [
             "在本机建立到实验室服务器的 Codex 隧道",
-            "可能暂时中断已有的同类隧道",
+            "会先断开旧隧道再重建，约几秒",
+            "修复只重建隧道，不动服务器上已开的终端；Cursor 连不上就重启 Cursor 再试",
+            "提示：首次使用需在服务器终端运行 codex login --device-auth",
         ],
     },
     "ydrive": {
-        "button": "修复此问题",
+        "button": "修复",
         "confirm": True,
         "requires_admin": False,
         "effects": [
@@ -135,7 +160,7 @@ def _item(
         "repair_plan": plan.get("effects") or [],
         "requires_admin": bool(plan.get("requires_admin")),
         "confirm": bool(plan.get("confirm")),
-        "button": plan.get("button") or "修复此问题",
+        "button": plan.get("button") or "修复",
         "extra_button": extra_button,
         "actionable": bool(actionable),
         "visible": bool(visible),
@@ -225,6 +250,42 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
         if cafe["user_status"] == "ok":
             cafe["actionable"] = False
 
+    ecnu_snap = snap.get("ecnu_portal") or {}
+    ecnu_st = ecnu_snap.get("status") or "na"
+    ecnu_evidence = list(ecnu_snap.get("evidence") or [])
+    if ecnu_st in BROKEN:
+        ecnu_portal = _item(
+            "ecnu_portal",
+            status=ecnu_st,
+            user_status="need_action",
+            reason_short=ecnu_snap.get("detail") or "华东师大校园网官网登录页无法连接。",
+            evidence=ecnu_evidence,
+            next_action="点击「修复直连并打开登录页」：将校内域名加入代理绕过名单、刷新 DNS 并打开官方登录页。",
+            actionable=True,
+            visible=True,
+        )
+    elif ecnu_st == "ok":
+        ecnu_portal = _item(
+            "ecnu_portal",
+            status="ok",
+            user_status="ok",
+            reason_short=ecnu_snap.get("detail") or "华东师大校园网直连与登录页正常。",
+            evidence=ecnu_evidence,
+            next_action="无需操作",
+            actionable=False,
+            visible=True,
+        )
+    else:
+        ecnu_portal = _item(
+            "ecnu_portal",
+            status="na",
+            user_status="unused",
+            applicability="off",
+            reason_short="当前不在华东师大校园网环境。",
+            visible=False,
+            actionable=False,
+        )
+
     if portal_block:
         abc_gpt = _item(
             "abc_gpt",
@@ -242,7 +303,7 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
             status="na",
             user_status="unchecked",
             applicability="pending",
-            reason_short="尚未检查 FastABC 与 ChatGPT。网页能打开不等于 ChatGPT 可用。",
+            reason_short="检查 FastABC 是否在运行，以及能否连上 ChatGPT。",
             next_action="点击「检查 FastABC 与 ChatGPT」。",
             actionable=False,
         )
@@ -286,6 +347,82 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
                 evidence=evidence, next_action="请重新检查。", actionable=False,
             )
 
+    ag_snap = snap.get("antigravity") or {}
+    ag_st = ag_snap.get("status") or "na"
+    ag_installed = bool(ag_snap.get("installed"))
+
+    if not ag_installed or ag_st == "na":
+        antigravity = _item(
+            "antigravity",
+            status="na",
+            user_status="unused",
+            applicability="off",
+            reason_short="本机未安装 Antigravity，已跳过。",
+            visible=False,
+            actionable=False,
+        )
+    elif portal_block:
+        antigravity = _item(
+            "antigravity",
+            status="na",
+            user_status="blocked",
+            applicability="blocked",
+            reason_short="等待网页登录完成，暂不检查 Antigravity。",
+            next_action="请先完成网页登录。",
+            blocked_by="cafe",
+            actionable=False,
+        )
+    elif light:
+        antigravity = _item(
+            "antigravity",
+            status="na",
+            user_status="unchecked",
+            applicability="pending",
+            reason_short="检查 Antigravity 与 Google AI 端点是否可连。",
+            next_action="点击「重新检查」。",
+            actionable=False,
+        )
+    elif ag_st == "ok":
+        antigravity = _item(
+            "antigravity",
+            status="ok",
+            user_status="ok",
+            reason_short=ag_snap.get("detail") or "Google AI 核心端点已连通。",
+            evidence=[ag_snap.get("detail") or ""],
+            next_action="无需操作",
+            actionable=False,
+        )
+    elif ag_st == "off":
+        antigravity = _item(
+            "antigravity",
+            status="off",
+            user_status="check_suggested",
+            reason_short=ag_snap.get("detail") or "FastABC 当前未运行，Antigravity 无法联网。",
+            evidence=[ag_snap.get("detail") or ""],
+            next_action="启动 FastABC 并同步 Antigravity 代理环境。",
+            actionable=True,
+        )
+    elif ag_st in BROKEN:
+        antigravity = _item(
+            "antigravity",
+            status=ag_st,
+            user_status="need_action",
+            reason_short=ag_snap.get("detail") or "Antigravity 网络代理异常。",
+            evidence=[ag_snap.get("detail") or ""],
+            next_action="修复并同步本地代理环境变量，确保 Google AI 端点可达。",
+            actionable=True,
+        )
+    else:
+        antigravity = _item(
+            "antigravity",
+            status="na",
+            user_status="unused",
+            applicability="off",
+            reason_short="未启用 Antigravity 检查。",
+            visible=False,
+            actionable=False,
+        )
+
     campus = snap.get("campus") or {}
     abc = snap.get("abc") or {}
     split_needed = scope["need_campus_with_chatgpt"]
@@ -293,7 +430,7 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
         dorm = _item(
             "dorm_vpn", status="na", user_status="unused",
             applicability="off",
-            reason_short="未启用「同时使用校园 VPN 和 ChatGPT」。",
+            reason_short="未在设置中勾选，已跳过；可在设置中开启。",
             visible=False, actionable=False,
         )
     elif portal_block:
@@ -307,7 +444,7 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
         dorm = _item(
             "dorm_vpn", status="na", user_status="unchecked",
             applicability="pending",
-            reason_short="尚未检查校园 VPN 与 FastABC 是否冲突。",
+            reason_short="检查校园 VPN 与 FastABC 是否互相抢占路由。",
             next_action="点击「重新检查」。", actionable=False,
         )
     elif campus.get("status") == "ok" and abc.get("status") == "ok":
@@ -363,17 +500,17 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
         ydrive = _lab_unused("ydrive", "未填写 SSH，无法使用 Y 盘。")
     elif light or not lab:
         cursor = _item("cursor_ssh", status="na", user_status="unchecked", applicability="pending",
-                       reason_short="尚未检查 SSH / Cursor。", next_action="点击「重新检查」。",
+                       reason_short="检查能否用 SSH 别名连上服务器，以及 Cursor 远端是否就绪。",
                        actionable=False, visible=scope["cursor"])
         if cfg.get("codex_enabled"):
             codex = _item("codex", status="na", user_status="unchecked", applicability="pending",
-                          reason_short="尚未检查 Codex。", next_action="点击「重新检查」。",
+                          reason_short="检查到服务器的 Codex 隧道是否在运行。",
                           actionable=False)
         else:
             codex = _lab_unused("codex", "未启用 Codex。")
         if cfg.get("ydrive_enabled"):
             ydrive = _item("ydrive", status="na", user_status="unchecked", applicability="pending",
-                           reason_short="尚未检查 Y 盘。", next_action="点击「重新检查」。",
+                           reason_short="检查服务器文件是否已映射为 Y 盘。",
                            actionable=False)
         else:
             ydrive = _lab_unused("ydrive", "未启用 Y 盘。")
@@ -408,7 +545,19 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
         else:
             cdx = snap.get("codex") or {}
             st = cdx.get("status") or "na"
-            if st == "ok":
+            if cdx.get("transport_only") and st == "ok":
+                codex = _item(
+                    "codex", status="ok", user_status="ok",
+                    reason_short=cdx.get("detail") or "Codex 网络链路正常。",
+                    evidence=[cdx.get("detail") or "", cdx.get("monitor_note") or
+                              "本项只检测网络链路，不判断账号登录状态。"],
+                    next_action=(
+                        "Codex 正常使用或正在执行任务时无需操作；"
+                        "仅在无法登录时查看「登录帮助」。"
+                    ),
+                    actionable=False,
+                )
+            elif st == "ok":
                 codex = _item("codex", status="ok", user_status="ok",
                               reason_short=cdx.get("detail") or "连接正常。",
                               evidence=[cdx.get("detail") or ""], next_action="无需操作", actionable=False)
@@ -424,6 +573,13 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
                 codex = _item("codex", status="na", user_status="unused",
                               reason_short=cdx.get("detail") or "未启用 Codex。",
                               visible=False, actionable=False)
+            codex["extra_button"] = "登录帮助"
+            runtime = cdx.get("runtime") or {}
+            if isinstance(runtime, dict) and runtime.get("needs_restart"):
+                codex["evidence"].append(
+                    f"有 {runtime['needs_restart']} 个会话的代理环境与本工具不同，"
+                    "可能使用其他网络路径；不能据此判断故障，任务正常时无需处理。"
+                )
 
         if not cfg.get("ydrive_enabled"):
             ydrive = _lab_unused("ydrive", "未启用 Y 盘。")
@@ -446,7 +602,7 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
                                reason_short=y.get("detail") or "未启用 Y 盘。",
                                visible=False, actionable=False)
 
-    rows = [cafe, abc_gpt, dorm, cursor, codex, ydrive]
+    rows = [cafe, ecnu_portal, abc_gpt, antigravity, dorm, cursor, codex, ydrive]
     for row in rows:
         row["title"] = LABELS.get(row["key"], row["title"])
         row["label"] = row["title"]

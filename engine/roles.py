@@ -49,6 +49,9 @@ def ensure_migrated(cfg: dict | None) -> tuple[dict, bool]:
     if "chatgpt_desktop_enabled" not in cfg:
         cfg["chatgpt_desktop_enabled"] = raw != "abc_only"
         changed = True
+    if "antigravity_enabled" not in cfg:
+        cfg["antigravity_enabled"] = True
+        changed = True
     if raw == "cafe":
         cfg["profile"] = "auto"
         changed = True
@@ -81,6 +84,14 @@ def chatgpt_desktop_enabled(cfg: dict | None = None) -> bool:
     if "chatgpt_desktop_enabled" in cfg:
         return bool(cfg.get("chatgpt_desktop_enabled"))
     return str(cfg.get("profile") or "") != "abc_only"
+
+
+def antigravity_enabled(cfg: dict | None = None) -> bool:
+    cfg = cfg or {}
+    if "antigravity_enabled" in cfg and cfg.get("antigravity_enabled") is not None:
+        return bool(cfg.get("antigravity_enabled"))
+    from .antigravity_diag import antigravity_enabled as ag_enabled
+    return ag_enabled(cfg)
 
 
 def detect_profile(cfg: dict | None = None) -> str:
@@ -173,6 +184,7 @@ def effective_scope(cfg: dict | None = None) -> dict:
         "lab_services": lab,
         "ssh_ready": ssh_on,
         "chatgpt_desktop": chatgpt_desktop_enabled(cfg),
+        "antigravity": antigravity_enabled(cfg),
         "need_campus_with_chatgpt": need_campus_with_chatgpt(cfg),
         "cursor": lab and ssh_on and bool(cfg.get("cursor_ssh_enabled", True)),
         "codex": lab and ssh_on and bool(cfg.get("codex_enabled")),

@@ -5,3 +5,6 @@ dist/
 .release-tmp/
 *.exe
 release/
+# IDE 会话缓存与备份运行日志（含本机盘符与进度内容）
+.zcode/
+备份日志/

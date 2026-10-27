@@ -11,55 +11,56 @@ from pathlib import Path
 from .common import (
     IE_KEY,
     PROXY_ENV,
+    process_table,
     resource_dir,
     run,
     tcp_open,
 )
 from . import ports as portscan
+from .check_round import round_cached
 
 
 def find_abc_exe(configured: str = "") -> Path | None:
-    candidates: list[Path] = []
     if configured:
-        candidates.append(Path(configured))
-    running = run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            "(Get-CimInstance Win32_Process -Filter \"Name='abcfast.exe'\" -EA SilentlyContinue | "
-            "Select-Object -First 1 -ExpandProperty ExecutablePath)",
-        ],
-        timeout=12,
-    )
-    running_path = Path((running.stdout or "").strip().strip('"'))
-    if running_path.is_file():
-        candidates.append(running_path)
-    where = run(["where.exe", "abcfast.exe"], timeout=8)
-    for line in (where.stdout or "").splitlines():
-        path = Path(line.strip().strip('"'))
-        if path.is_file():
-            candidates.append(path)
-    candidates += [
+        p = Path(configured)
+        if p.is_file():
+            return p
+    candidates = [
         Path(r"C:\Program Files (x86)\ABCFAST\abcfast.exe"),
         Path(r"C:\Program Files\ABCFAST\abcfast.exe"),
         Path(r"D:\ABCFAST\abcfast.exe"),
         Path(r"D:\Apps\ABCFAST\abcfast.exe"),
     ]
-    seen: set[str] = set()
-    for path in candidates:
-        key = str(path).lower()
-        if key in seen:
-            continue
-        seen.add(key)
-        if path.is_file():
-            return path
+    for p in candidates:
+        if p.is_file():
+            return p
+    where = run(["where.exe", "abcfast.exe"], timeout=2)
+    for line in (where.stdout or "").splitlines():
+        p = Path(line.strip().strip('"'))
+        if p.is_file():
+            return p
+    if abc_running():
+        running = run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "(Get-CimInstance Win32_Process -Filter \"Name='abcfast.exe'\" -EA SilentlyContinue | "
+                "Select-Object -First 1 -ExpandProperty ExecutablePath)",
+            ],
+            timeout=5,
+        )
+        running_path = Path((running.stdout or "").strip().strip('"'))
+        if running_path.is_file():
+            return running_path
     return None
 
 
+@round_cached
 def abc_running() -> bool:
-    r = run(["tasklist", "/FI", "IMAGENAME eq abcfast.exe", "/FO", "CSV", "/NH"], timeout=10)
-    return "abcfast.exe" in (r.stdout or "").lower()
+    r = process_table(timeout=10)
+    return any(line.split(",", 1)[0].strip('"').lower() == "abcfast.exe"
+               for line in (r.stdout or "").splitlines())
 
 
 def find_socks_port() -> int | None:
@@ -70,7 +71,13 @@ def find_http_port() -> int | None:
     return portscan.find_http_port()
 
 
+@round_cached
 def tap_up() -> bool:
+    try:
+        from .win32_net import is_tap_up
+        return is_tap_up()
+    except Exception:
+        pass
     r = run(
         [
             "powershell",
@@ -122,15 +129,62 @@ def clear_dead_proxy(log) -> None:
 PROXY_BYPASS = (
     "localhost;127.*;10.*;192.168.*;"
     "172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;"
-    "172.30.*;172.31.*;222.204.244.*;*.lflab.cn;<local>"
+    "172.30.*;172.31.*;222.204.244.*;*.lflab.cn;*.ecnu.edu.cn;202.120.*;<local>"
 )
 
 
+def ensure_ecnu_bypass(log=None) -> bool:
+    """Ensure *.ecnu.edu.cn and 202.120.* are in IE/WinHTTP proxy bypass list."""
+    import winreg
+
+    updated = False
+    try:
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, IE_KEY, 0, winreg.KEY_READ | winreg.KEY_SET_VALUE) as key:
+            try:
+                override = str(winreg.QueryValueEx(key, "ProxyOverride")[0] or "")
+            except OSError:
+                override = ""
+            if "*.ecnu.edu.cn" not in override or "202.120.*" not in override:
+                items = [x.strip() for x in override.split(";") if x.strip()]
+                for target in ("*.ecnu.edu.cn", "202.120.*"):
+                    if target not in items:
+                        if "<local>" in items:
+                            items.insert(items.index("<local>"), target)
+                        else:
+                            items.append(target)
+                new_override = ";".join(items) if items else PROXY_BYPASS
+                winreg.SetValueEx(key, "ProxyOverride", 0, winreg.REG_SZ, new_override)
+                updated = True
+                if log:
+                    log("已将华东师大域名 *.ecnu.edu.cn 与 202.120.* 加入系统代理绕过名单")
+    except Exception as exc:
+        if log:
+            log(f"更新系统代理白名单失败: {exc}")
+
+    if updated:
+        try:
+            ctypes.windll.wininet.InternetSetOptionW(None, 39, None, 0)
+            ctypes.windll.wininet.InternetSetOptionW(None, 37, None, 0)
+        except Exception:
+            pass
+        # Also sync to winhttp if winhttp proxy is active
+        winhttp = winhttp_proxy()
+        if winhttp.get("port"):
+            addr = f"127.0.0.1:{winhttp['port']}"
+            run(["netsh", "winhttp", "set", "proxy", f"proxy-server={addr}", f"bypass-list={PROXY_BYPASS}"], timeout=15)
+            if log:
+                log("已同步更新 WinHTTP 代理绕过名单")
+    return updated
+
+
+@round_cached
 def chatgpt_app_running() -> bool:
-    result = run(["tasklist", "/FI", "IMAGENAME eq ChatGPT.exe", "/NH"], timeout=10)
-    return "chatgpt.exe" in (result.stdout or "").lower()
+    result = process_table(timeout=10)
+    return any(line.split(",", 1)[0].strip('"').lower() == "chatgpt.exe"
+               for line in (result.stdout or "").splitlines())
 
 
+@round_cached
 def ie_proxy() -> dict:
     import winreg
 
@@ -154,6 +208,7 @@ def ie_proxy() -> dict:
     return {"enable": bool(enable), "server": server, "port": port}
 
 
+@round_cached
 def winhttp_proxy() -> dict:
     result = run(["netsh", "winhttp", "show", "proxy"], timeout=10)
     text = ((result.stdout or "") + "\n" + (result.stderr or "")).strip()
@@ -337,15 +392,16 @@ def set_http_proxy(port: int, log) -> None:
         winreg.SetValueEx(k, "ProxyEnable", 0, winreg.REG_DWORD, 1)
         winreg.SetValueEx(k, "ProxyServer", 0, winreg.REG_SZ, addr)
         winreg.SetValueEx(k, "ProxyOverride", 0, winreg.REG_SZ, PROXY_BYPASS)
-    for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy"):
-        ctypes.windll.kernel32.SetEnvironmentVariableW(name, f"http://{addr}")
-        subprocess.run(
-            ["powershell", "-NoProfile", "-Command",
-             f"[Environment]::SetEnvironmentVariable('{name}','http://{addr}','User')"],
-            capture_output=True,
-            timeout=15,
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+    env_vars = {
+        name: f"http://{addr}"
+        for name in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy")
+    }
+    try:
+        from .win32_net import set_user_env_fast
+        set_user_env_fast(env_vars)
+    except Exception:
+        for name, val in env_vars.items():
+            ctypes.windll.kernel32.SetEnvironmentVariableW(name, val)
     try:
         ctypes.windll.wininet.InternetSetOptionW(None, 39, None, 0)
         ctypes.windll.wininet.InternetSetOptionW(None, 37, None, 0)
@@ -425,18 +481,34 @@ def ensure_chatgpt_client(cfg: dict, log, elevate: bool | None = None) -> dict:
 
 
 def _stop_forwarder() -> None:
-    run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            "Get-CimInstance Win32_Process | "
-            "Where-Object { $_.CommandLine -and "
-            "($_.CommandLine -match 'http_to_socks.py' -or $_.CommandLine -match '--http-forwarder') } | "
-            "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -EA SilentlyContinue }",
-        ],
-        timeout=20,
-    )
+    from .common import APP_DIR
+    pid_file = APP_DIR / "forwarder.pid"
+    stopped = False
+    if pid_file.is_file():
+        try:
+            pid = int(pid_file.read_text(encoding="utf-8").strip())
+            if pid > 0:
+                run(["taskkill", "/F", "/T", "/PID", str(pid)], timeout=5)
+                stopped = True
+        except Exception:
+            pass
+        try:
+            pid_file.unlink(missing_ok=True)
+        except OSError:
+            pass
+    if not stopped:
+        run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_Process | "
+                "Where-Object { $_.CommandLine -and "
+                "($_.CommandLine -match 'http_to_socks.py' -or $_.CommandLine -match '--http-forwarder') } | "
+                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -EA SilentlyContinue }",
+            ],
+            timeout=10,
+        )
     portscan.invalidate()
 
 
@@ -454,8 +526,16 @@ def start_http_forwarder(http_port: int, socks_port: int, log) -> bool:
         python = str(py) if py.is_file() else "python"
         cmd = [python, "-u", str(script), "--listen", str(http_port), "--socks", str(socks_port)]
         cwd = str(script.parent)
-    subprocess.Popen(cmd, cwd=cwd, creationflags=subprocess.CREATE_NO_WINDOW)
-    time.sleep(0.8)
+    env = os.environ.copy()
+    if getattr(sys, "frozen", False):
+        env["PYINSTALLER_RESET_ENVIRONMENT"] = "1"
+    proc = subprocess.Popen(cmd, cwd=cwd, creationflags=subprocess.CREATE_NO_WINDOW, env=env)
+    try:
+        from .common import APP_DIR
+        (APP_DIR / "forwarder.pid").write_text(str(proc.pid), encoding="utf-8")
+    except Exception:
+        pass
+    time.sleep(0.5)
     portscan.invalidate()
     ok = tcp_open("127.0.0.1", http_port, 0.4)
     log(f"HTTP 转发 {http_port} -> SOCKS {socks_port}: {'成功' if ok else '失败'}")

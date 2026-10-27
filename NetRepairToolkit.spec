@@ -6,7 +6,7 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[('resources', 'resources')],
-    hiddenimports=['engine', 'engine.common', 'engine.abc_local', 'engine.codex_wrap', 'engine.ydrive', 'engine.diagnose', 'engine.cursor_ssh', 'engine.ports', 'engine.cisco', 'engine.roles', 'engine.captive', 'engine.problems', 'shlex', 'argparse', 'uuid', 'hashlib', 'contextlib', 'json', 'pathlib', 'urllib', 'urllib.parse', 'select', 'struct'],
+    hiddenimports=['engine', 'engine.common', 'engine.check_round', 'engine.codex_ide', 'html.parser', 'engine.abc_local', 'engine.codex_wrap', 'engine.ydrive', 'engine.diagnose', 'engine.cursor_ssh', 'engine.ports', 'engine.cisco', 'engine.roles', 'engine.captive', 'engine.problems', 'engine.win32_net', 'engine.antigravity_diag', 'shlex', 'argparse', 'uuid', 'hashlib', 'contextlib', 'json', 'pathlib', 'urllib', 'urllib.parse', 'select', 'struct'],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
@@ -35,6 +35,6 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
-    icon=['D:/UserData/Desktop/网络检修工具/assets/app.ico'],
-    manifest='D:/UserData/Desktop/网络检修工具/assets/app.manifest',
+    icon=['C:/Users/JLY/Desktop/网络检修工具/assets/app.ico'],
+    manifest='C:/Users/JLY/Desktop/网络检修工具/assets/app.manifest',
 )

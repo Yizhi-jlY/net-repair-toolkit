@@ -61,13 +61,12 @@ def local_cursor_info() -> dict:
 
 def download_urls(info: dict) -> list[str]:
     commits = []
-    for item in (info.get("realCommit"), info.get("commit")):
+    for item in (info.get("commit"), info.get("realCommit")):
         if item and item not in commits:
             commits.append(item)
     urls: list[str] = []
     template = info.get("template") or ""
     for commit in commits:
-        urls.append(f"https://downloads.cursor.com/production/{commit}/linux/x64/cursor-reh-linux-x64.tar.gz")
         if template:
             urls.append(
                 template.replace("${commit}", commit).replace("${os}", "linux").replace("${arch}", "x64")
@@ -75,6 +74,7 @@ def download_urls(info: dict) -> list[str]:
         urls.append(
             f"https://cursor.blob.core.windows.net/remote-releases/{commit}/vscode-reh-linux-x64.tar.gz"
         )
+        urls.append(f"https://downloads.cursor.com/production/{commit}/linux/x64/cursor-reh-linux-x64.tar.gz")
     seen = set()
     unique = []
     for url in urls:
@@ -131,7 +131,8 @@ def _ssh_script(cfg: dict, args: list[str], log, timeout: int = 240) -> str:
     out = ((result.stdout or "") + "\n" + (result.stderr or "")).strip()
     for line in out.splitlines():
         if line.startswith("CURSOR_"):
-            log(line)
+            if not line.startswith("CURSOR_"):
+                log(line)
     return out
 
 
@@ -170,6 +171,14 @@ def diagnose_cursor(cfg: dict, log) -> dict:
     if "CURSOR_OK" in out:
         tag = _first_tag(out, "CURSOR_OK")
         return {"status": "ok", "detail": f"{ssh_alias(cfg)} 已有匹配服务 {info['commit'][:10]}…"}
+    if "CURSOR_MISMATCH" in out:
+        tag = _first_tag(out, "CURSOR_MISMATCH")
+        found = ""
+        for part in tag.split():
+            if part.startswith("found="):
+                found = part.split("=", 1)[1][:8]
+        detail = f"{ssh_alias(cfg)} 核心版本不匹配 (远端 {found or '旧版'} != 本地 {info['commit'][:8]})"
+        return {"status": "warn", "detail": detail}
     if "CURSOR_MISSING" in out:
         return {"status": "warn", "detail": f"{ssh_alias(cfg)} 缺少 cursor-server {info['commit'][:10]}…"}
     err = (out or "SSH 检查失败")[-180:]
@@ -185,6 +194,7 @@ def _local_download(urls: list[str], dest: Path, log) -> bool:
             dest.unlink()
         result = run(
             [curl, "--noproxy", "*", "-L", "--fail", "--retry", "2",
+             "--ssl-no-revoke",
              "--connect-timeout", "20", "--max-time", "240", "-o", str(dest), url],
             timeout=260,
         )
@@ -210,25 +220,28 @@ def repair_cursor(cfg: dict, log) -> dict:
 
     log(f"确认 {ssh_target(cfg)} 上的 Cursor 远程服务 {info['commit'][:12]}…")
     urls = download_urls(info)
-    log("本机直下 tarball 经常卡住；已有服务则只补齐目录，缺失时让服务器自己下载")
+    log("已有正确服务则只补齐目录；缺失或版本不匹配时将清理旧版并部署匹配版本")
     out = _ssh_script(cfg, ["install", info["commit"], info["realCommit"], *urls], log, timeout=280)
     if "CURSOR_INSTALLED" in out:
-        return {"status": "ok", "detail": "远端 cursor-server 已安装", "local": local}
+        log("远端 cursor-server 部署完成，已清理残留进程。请在 Cursor 重新连接 Remote-SSH")
+        return {"status": "ok", "detail": f"{ssh_alias(cfg)} cursor-server 已安装 ({info['commit'][:8]})", "local": local}
     if "CURSOR_OK" in out:
-        log("远端 cursor-server 已完整，无需重装")
+        log("远端 cursor-server 已完整且版本匹配，无需重装")
         return {"status": "ok", "detail": f"{ssh_alias(cfg)} cursor-server 已就绪", "local": local}
 
-    log("服务器下载失败，改由本机下载后再 scp 上去")
-    tarball = Path(os.environ.get("TEMP", str(Path.home() / "AppData/Local/Temp"))) / "nrt-vscode-reh.tar.gz"
+    log("服务器在线下载未完成，改由本机下载后再 scp 上传")
+    tar_name = f"nrt-vscode-reh-{info['commit'][:16]}.tar.gz"
+    tarball = Path(os.environ.get("TEMP", str(Path.home() / "AppData/Local/Temp"))) / tar_name
     if not _local_download(urls, tarball, log):
         return {"status": "err", "detail": "远端与本机都未能下载 cursor-server", "local": local}
 
-    remote_tar = "/tmp/nrt-vscode-reh.tar.gz"
+    remote_tar = f"/tmp/{tar_name}"
     scp = scp_run(cfg, tarball, remote_tar, timeout=180)
     if scp.returncode != 0:
         log((scp.stderr or scp.stdout or "scp 失败")[-200:])
         return {"status": "err", "detail": "scp 上传 cursor-server 失败", "local": local}
     out = _ssh_script(cfg, ["extract", info["commit"], info["realCommit"], remote_tar], log, timeout=90)
     if "CURSOR_INSTALLED" in out or "CURSOR_OK" in out:
-        return {"status": "ok", "detail": "已通过本机上传安装 cursor-server", "local": local}
+        log("远端 cursor-server 部署完成。请在 Cursor 重新连接 Remote-SSH")
+        return {"status": "ok", "detail": f"{ssh_alias(cfg)} 已通过本机上传安装 cursor-server", "local": local}
     return {"status": "err", "detail": (out or "解压失败")[-180:], "local": local}

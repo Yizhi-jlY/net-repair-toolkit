@@ -1,2 +1,2 @@
-pyinstaller>=6.0
+pyinstaller>=6.9
 pillow>=10.0

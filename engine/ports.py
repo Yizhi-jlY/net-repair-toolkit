@@ -7,7 +7,8 @@ import socket
 import time
 from dataclasses import dataclass, field
 
-from .common import HTTP_CANDIDATES, IE_KEY, PROXY_ENV, SOCKS_CANDIDATES, run, tcp_open
+from .common import HTTP_CANDIDATES, IE_KEY, PROXY_ENV, SOCKS_CANDIDATES, process_table, run, tcp_open
+from .check_round import current_round
 
 SYSTEM_PORTS = {
     135, 139, 445, 2179, 2869, 3389, 5040, 5353, 5357, 5358, 5432, 5985, 7680,
@@ -45,7 +46,7 @@ PROXY_RANGES = (
 
 _cache: "Discovery | None" = None
 _cache_at = 0.0
-_CACHE_TTL = 1.2
+_CACHE_TTL = 3.0
 
 
 @dataclass
@@ -99,7 +100,7 @@ def listening_loopback() -> dict[int, int]:
 def _pid_names(pids: set[int]) -> dict[int, str]:
     if not pids:
         return {}
-    result = run(["tasklist", "/FO", "CSV", "/NH"], timeout=10)
+    result = process_table(timeout=10)
     names: dict[int, str] = {}
     for line in (result.stdout or "").splitlines():
         parts = [p.strip().strip('"') for p in line.split(",")]
@@ -135,7 +136,7 @@ def _configured_ports() -> list[int]:
     return ports
 
 
-def _handshake_socks(port: int, timeout: float = 0.25) -> bool:
+def _handshake_socks(port: int, timeout: float = 0.15) -> bool:
     try:
         sock = socket.create_connection(("127.0.0.1", port), timeout)
         sock.settimeout(timeout)
@@ -147,7 +148,7 @@ def _handshake_socks(port: int, timeout: float = 0.25) -> bool:
         return False
 
 
-def _handshake_http(port: int, timeout: float = 0.35) -> str | None:
+def _handshake_http(port: int, timeout: float = 0.2) -> str | None:
     """Return 'ok', 'maybe' (looks like HTTP proxy), or None."""
     try:
         sock = socket.create_connection(("127.0.0.1", port), timeout)
@@ -180,7 +181,7 @@ def _looks_like_proxy(port: int, proc: str) -> bool:
     return any(lo <= port <= hi for lo, hi in PROXY_RANGES)
 
 
-def _curl_via(proxy: str, url: str = "https://www.baidu.com", timeout: int = 5) -> bool:
+def _curl_via(proxy: str, url: str = "https://www.baidu.com", timeout: int = 3) -> bool:
     result = run(
         [
             "curl.exe",
@@ -190,14 +191,14 @@ def _curl_via(proxy: str, url: str = "https://www.baidu.com", timeout: int = 5) 
             "-w",
             "%{http_code}",
             "--connect-timeout",
-            "3",
+            "1.5",
             "--max-time",
             str(timeout),
             "-x",
             proxy,
             url,
         ],
-        timeout=timeout + 3,
+        timeout=timeout + 2,
     )
     if result.returncode != 0:
         return False
@@ -239,6 +240,18 @@ def _prefer_http(hits: list[PortHit]) -> int | None:
 
 
 def discover(*, force: bool = False, probe_http: bool = True) -> Discovery:
+    round_state = current_round()
+    if round_state is not None:
+        if force:
+            for mode in (False, True):
+                round_state.invalidate(("proxy_ports", mode))
+        return round_state.cached(
+            ("proxy_ports", probe_http), lambda: _discover(force=True, probe_http=probe_http)
+        )
+    return _discover(force=force, probe_http=probe_http)
+
+
+def _discover(*, force: bool = False, probe_http: bool = True) -> Discovery:
     global _cache, _cache_at
     now = time.monotonic()
     if not force and _cache and now - _cache_at < _CACHE_TTL:
@@ -248,11 +261,12 @@ def discover(*, force: bool = False, probe_http: bool = True) -> Discovery:
     ports = set(listeners) | set(HINT_PORTS) | set(_configured_ports())
     names = _pid_names(set(listeners.values()))
     hits: list[PortHit] = []
+    need_probe: list[PortHit] = []
 
     for port in sorted(p for p in ports if 1024 < p < 65536 and p not in SYSTEM_PORTS):
         pid = listeners.get(port, 0)
         proc = names.get(pid, "")
-        if port not in listeners and not tcp_open("127.0.0.1", port, 0.12):
+        if port not in listeners and not tcp_open("127.0.0.1", port, 0.05):
             continue
         if not _looks_like_proxy(port, proc):
             continue
@@ -261,6 +275,7 @@ def discover(*, force: bool = False, probe_http: bool = True) -> Discovery:
             hit.kind = "socks"
             hit.usable = True
             hit.note = f"SOCKS5 {proc or 'unknown'}".strip()
+            hits.append(hit)
         else:
             http_state = _handshake_http(port)
             if not http_state:
@@ -269,15 +284,28 @@ def discover(*, force: bool = False, probe_http: bool = True) -> Discovery:
             hit.note = f"HTTP {proc or 'unknown'}".strip()
             if http_state == "ok":
                 hit.usable = True
+                hits.append(hit)
             elif probe_http:
-                hit.usable = _curl_via(f"http://127.0.0.1:{port}")
-                if not hit.usable:
-                    hit.kind = "dead-http"
-                    hit.note += "（端口开着但代理不可用）"
+                need_probe.append(hit)
             else:
                 hit.usable = False
                 hit.kind = "dead-http"
-        hits.append(hit)
+                hits.append(hit)
+
+    if need_probe:
+        from concurrent.futures import ThreadPoolExecutor
+        def _test_hit(h: PortHit) -> PortHit:
+            u = _curl_via(f"http://127.0.0.1:{h.port}")
+            if u:
+                h.usable = True
+            else:
+                h.usable = False
+                h.kind = "dead-http"
+                h.note += "（端口开着但代理不可用）"
+            return h
+        with ThreadPoolExecutor(max_workers=min(4, len(need_probe))) as executor:
+            tested = list(executor.map(_test_hit, need_probe))
+            hits.extend(tested)
 
     socks = [h for h in hits if h.kind == "socks"]
     http_ok = [h for h in hits if h.kind == "http" and h.usable]
@@ -297,6 +325,10 @@ def discover(*, force: bool = False, probe_http: bool = True) -> Discovery:
 def invalidate() -> None:
     global _cache, _cache_at
     _cache, _cache_at = None, 0.0
+    round_state = current_round()
+    if round_state is not None:
+        for mode in (False, True):
+            round_state.invalidate(("proxy_ports", mode))
 
 
 def find_socks_port() -> int | None:
@@ -323,14 +355,14 @@ def summarize(found: Discovery) -> str:
     parts = []
     if found.best_socks:
         hit = next(h for h in found.socks if h.port == found.best_socks)
-        parts.append(f"SOCKS {found.best_socks}({hit.proc or '握手确认'})")
+        parts.append(f"SOCKS {found.best_socks}（{hit.proc or '握手确认'}）")
     else:
-        parts.append("无SOCKS")
+        parts.append("无 SOCKS")
     if found.best_http:
         hit = next(h for h in found.http_ok if h.port == found.best_http)
-        parts.append(f"HTTP {found.best_http}可用({hit.proc or '探测通过'})")
+        parts.append(f"HTTP {found.best_http} 可用（{hit.proc or '探测通过'}）")
     else:
-        parts.append("无可用HTTP")
+        parts.append("无可用 HTTP")
     if found.http_dead:
-        parts.append("失效HTTP " + ",".join(str(h.port) for h in found.http_dead))
+        parts.append("失效 HTTP " + "、".join(str(h.port) for h in found.http_dead))
     return "；".join(parts)

@@ -12,8 +12,22 @@ base="$HOME/.cursor-server/bin"
 dest="$base/$commit"
 dest_real="$base/$real"
 dest_nested="$base/linux-x64/$commit"
-tarball="$HOME/.cursor-server/nrt-vscode-reh.tar.gz"
+tarball="$HOME/.cursor-server/nrt-vscode-reh-$commit.tar.gz"
+legacy_tarball="$HOME/.cursor-server/nrt-vscode-reh.tar.gz"
 mkdir -p "$HOME/.cursor-server"
+
+get_server_commit() {
+  local d=${1:-}
+  local p=""
+  if [[ -f "$d/product.json" ]]; then
+    p="$d/product.json"
+  elif [[ -f "$d/../product.json" ]]; then
+    p="$d/../product.json"
+  fi
+  if [[ -n "$p" ]]; then
+    grep -oE '"commit"\s*:\s*"[^"]+"' "$p" 2>/dev/null | head -n 1 | cut -d'"' -f4 || echo ""
+  fi
+}
 
 is_complete() {
   local d=${1:-}
@@ -21,24 +35,66 @@ is_complete() {
   [[ -x "$d/node" || -x "$d/bin/node" ]] || return 1
   [[ -e "$d/bin/cursor-server" || -e "$d/bin/code-server" || -e "$d/out/server-main.js" \
      || -e "$d/out/vs/server/node/server.main.js" || -e "$d/out/vs/code/node/cli.js" ]] || return 1
+  # Verify product.json commit if present
+  local c
+  c=$(get_server_commit "$d")
+  if [[ -n "$c" ]]; then
+    if [[ "$c" != "$commit" && "$c" != "$real" ]]; then
+      return 1
+    fi
+  fi
   return 0
+}
+
+kill_stale_processes() {
+  local target_dir=${1:-}
+  if [[ -n "$target_dir" && -d "$target_dir" ]]; then
+    fuser -k -9 "$target_dir" 2>/dev/null || true
+    pkill -9 -f "node.*$target_dir" 2>/dev/null || true
+  fi
+  pkill -9 -f "node.*out/server-main.js" 2>/dev/null || true
+  pkill -9 -f "bin/cursor-server" 2>/dev/null || true
+  pkill -9 -f "multiplex-server" 2>/dev/null || true
+  pgrep -f "node.*$commit" 2>/dev/null | grep -v "^$$$" | xargs -r kill -9 2>/dev/null || true
+  if [[ "$real" != "$commit" ]]; then
+    pgrep -f "node.*$real" 2>/dev/null | grep -v "^$$$" | xargs -r kill -9 2>/dev/null || true
+  fi
+  sleep 1
+}
+
+clean_invalid_target() {
+  local target=$1
+  if [[ -L "$target" ]]; then
+    rm -f "$target" 2>/dev/null || true
+  elif [[ -e "$target" ]] && ! is_complete "$target"; then
+    echo "CURSOR_PURGE_MISMATCH path=$target"
+    kill_stale_processes "$target"
+    rm -rf "$target" 2>/dev/null || true
+    if [[ -d "$target" ]] && ! is_complete "$target"; then
+      local trash="$HOME/.cursor-server/.trash-$(date +%s%N 2>/dev/null || date +%s)"
+      mv "$target" "$trash" 2>/dev/null || true
+      rm -rf "$target" 2>/dev/null || true
+    fi
+  fi
 }
 
 report_ok() {
   echo "CURSOR_OK path=$1 commit=$commit"
 }
 
-# Never rm -rf an existing server tree; a live Cursor session may have those files open.
 link_aliases() {
   local src=$1
   mkdir -p "$base/linux-x64"
   if [[ "$src" != "$dest" ]] && ! is_complete "$dest"; then
+    rm -rf "$dest" 2>/dev/null || true
     ln -sfn "$src" "$dest" || true
   fi
   if [[ "$real" != "$commit" && "$src" != "$dest_real" ]] && ! is_complete "$dest_real"; then
+    rm -rf "$dest_real" 2>/dev/null || true
     ln -sfn "$commit" "$dest_real" || ln -sfn "$src" "$dest_real" || true
   fi
   if [[ "$src" != "$dest_nested" ]] && ! is_complete "$dest_nested"; then
+    rm -rf "$dest_nested" 2>/dev/null || true
     ln -sfn "../$commit" "$dest_nested" || ln -sfn "$src" "$dest_nested" || true
   fi
 }
@@ -61,7 +117,21 @@ if [[ -n "$complete_src" ]]; then
 fi
 
 if [[ "$mode" == check ]]; then
-  echo "CURSOR_MISSING commit=$commit real=$real"
+  found_c=""
+  for cand in "$dest" "$dest_nested" "$dest_real"; do
+    if [[ -d "$cand" ]]; then
+      fc=$(get_server_commit "$cand")
+      if [[ -n "$fc" ]]; then
+        found_c=$fc
+        break
+      fi
+    fi
+  done
+  if [[ -n "$found_c" ]]; then
+    echo "CURSOR_MISMATCH found=$found_c expected=$commit real=$real"
+  else
+    echo "CURSOR_MISSING commit=$commit real=$real"
+  fi
   exit 0
 fi
 
@@ -83,10 +153,17 @@ extract_tarball() {
   if [[ "$(basename "$srcdir")" == "bin" && -f "$srcdir/../product.json" ]]; then
     srcdir=$(dirname "$srcdir")
   fi
-  mkdir -p "$base"
-  if [[ -L "$dest" ]]; then
-    rm -f "$dest"
+  local extracted_commit
+  extracted_commit=$(get_server_commit "$srcdir")
+  if [[ -n "$extracted_commit" && "$extracted_commit" != "$commit" && "$extracted_commit" != "$real" ]]; then
+    rm -rf "$tmp"
+    echo "CURSOR_FAIL archive_mismatch_commit found=$extracted_commit expected=$commit"
+    rm -f "$archive"
+    return 1
   fi
+
+  mkdir -p "$base"
+  clean_invalid_target "$dest"
   mkdir -p "$dest"
   cp -a "$srcdir"/. "$dest"/
   chmod +x "$dest/node" 2>/dev/null || true
@@ -98,6 +175,7 @@ extract_tarball() {
     return 1
   fi
   link_aliases "$dest"
+  kill_stale_processes "$dest"
   echo "CURSOR_INSTALLED path=$dest commit=$commit"
   return 0
 }
@@ -106,6 +184,21 @@ if [[ "$mode" == extract ]]; then
   archive=${1:-$tarball}
   extract_tarball "$archive"
   exit $?
+fi
+
+# Clean invalid/mismatched targets before attempting download/install
+clean_invalid_target "$dest"
+clean_invalid_target "$dest_nested"
+if [[ "$real" != "$commit" ]]; then
+  clean_invalid_target "$dest_real"
+fi
+
+# Clean legacy unversioned tarball if its commit doesn't match
+if [[ -f "$legacy_tarball" ]]; then
+  leg_commit=$(tar -xzOf "$legacy_tarball" vscode-reh-linux-x64/product.json 2>/dev/null | grep -oE '"commit"\s*:\s*"[^"]+"' | head -n 1 | cut -d'"' -f4 || echo "")
+  if [[ -n "$leg_commit" && "$leg_commit" != "$commit" && "$leg_commit" != "$real" ]]; then
+    rm -f "$legacy_tarball"
+  fi
 fi
 
 if [[ -f "$tarball" ]] && [[ "$(stat -c%s "$tarball" 2>/dev/null || echo 0)" -gt 80000000 ]]; then

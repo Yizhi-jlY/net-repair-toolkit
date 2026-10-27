@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+import datetime as dt
 from pathlib import Path
 
 from .cisco import ssh_bind_ip
@@ -20,6 +21,8 @@ from .common import (
     ssh_run,
     ssh_target,
 )
+
+STATUS_FRESH_SECONDS = 120
 
 REMOTE_DISCOVER_PY = r"""
 import json, re, socket, subprocess
@@ -204,8 +207,11 @@ def write_runtime_config(cfg: dict, remote_port: int | None = None) -> Path:
         remote_port = parse_optional_port(cfg.get("codex_remote_port")) or int(
             cfg.get("codex_discovered_port") or 17990
         )
+    target = ssh_target(cfg)
+    login_user = target.rsplit("@", 1)[0] if "@" in target else ""
     data = {
         "ssh_host": ssh_alias(cfg) or str(cfg.get("ssh_host") or "").strip(),
+        "ssh_user": login_user,
         "remote_port": int(remote_port),
         "proxy_url": "auto",
         "bind_address": ssh_bind_ip(cfg),
@@ -214,6 +220,7 @@ def write_runtime_config(cfg: dict, remote_port: int | None = None) -> Path:
         "probe_urls": {
             "chatgpt": "https://chatgpt.com/backend-api/codex/models",
             "api": "https://api.openai.com/v1/models",
+            "login": "https://auth.openai.com/api/accounts/deviceauth/usercode",
         },
         "interval_seconds": 30,
         "probe_timeout_seconds": 8,
@@ -278,17 +285,32 @@ def watchdog_still_running(host: str, port: int) -> bool:
     lock = Path(os.environ.get("LOCALAPPDATA", "")) / "CodexNetwork" / f"{host}-{port}" / "watch.lock"
     if not lock.is_file():
         return False
+    return _watch_lock_held(lock)
+
+
+def _watch_lock_held(lock: Path) -> bool:
+    """Return whether a live watchdog owns its OS lock without creating files."""
     try:
-        data = json.loads(
-            (lock.parent / "status.json").read_text(encoding="utf-8")
-        )
-        pid = int(data.get("watcher_pid") or 0)
-    except (OSError, ValueError, TypeError):
-        pid = 0
-    if pid <= 0:
+        with lock.open("r+b") as stream:
+            stream.seek(0)
+            if os.name == "nt":
+                import msvcrt
+                try:
+                    msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                except OSError:
+                    return True
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except OSError:
+                    return True
+                fcntl.flock(stream, fcntl.LOCK_UN)
+    except OSError:
         return False
-    check = run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], timeout=8)
-    return str(pid) in (check.stdout or "")
+    return False
 
 
 def run_codex(mode: str, cfg: dict, log, timeout: int = 180) -> tuple[int, str]:
@@ -329,7 +351,7 @@ def diagnose_ssh(cfg: dict, log) -> dict:
     ok = r.returncode == 0 and "SSH_OK" in (r.stdout or "")
     detail = (r.stdout or r.stderr or "").strip()[:200]
     source = "设置" if str(cfg.get("ssh_host") or "").strip() else "自动识别 ~/.ssh/config"
-    log(f"SSH {host}（{source}）: {'成功' if ok else '失败'} {detail}")
+    log(f"SSH 连接{'成功' if ok else '失败'}：{host}（来自{source}）" + ("" if ok else f"，{detail}"))
     if ok:
         return {"status": "ok", "detail": f"{host} 可登录"}
     return {"status": "err", "detail": detail or host}
@@ -340,12 +362,47 @@ def local_codex_status_file(cfg: dict, port: int | None = None) -> Path | None:
     if not host:
         return None
     root = Path(os.environ.get("LOCALAPPDATA", "")) / "CodexNetwork"
-    if port:
-        path = root / f"{host}-{port}" / "status.json"
+    discovered = parse_optional_port(cfg.get("codex_discovered_port"))
+    if discovered:
+        path = root / f"{host}-{discovered}" / "status.json"
         if path.is_file():
             return path
-    for known in _local_known_ports(host):
-        path = root / f"{host}-{known}" / "status.json"
-        if path.is_file():
-            return path
-    return None
+    candidates = [path for path in root.glob(f"{host}-*/status.json") if path.is_file()]
+    if not candidates:
+        return None
+    return max(candidates, key=lambda path: path.stat().st_mtime)
+
+
+def codex_status_record(cfg: dict, port: int | None = None, *, now: dt.datetime | None = None) -> dict | None:
+    """Read a status record and attach verified freshness, lock and actual-port facts."""
+    path = local_codex_status_file(cfg, port)
+    if path is None:
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Status must be an object")
+    except (OSError, ValueError, TypeError):
+        return {"_path": str(path), "_port": path.parent.name.rsplit("-", 1)[-1], "_read_error": True}
+    try:
+        actual_port: int | str = int(path.parent.name.rsplit("-", 1)[-1])
+    except ValueError:
+        actual_port = path.parent.name
+    checked = str(data.get("checked_at") or "")
+    fresh = False
+    try:
+        checked_at = dt.datetime.fromisoformat(checked)
+        if checked_at.tzinfo is None:
+            checked_at = checked_at.astimezone()
+        current = now or dt.datetime.now().astimezone()
+        age = (current - checked_at).total_seconds()
+        fresh = -30 <= age <= STATUS_FRESH_SECONDS
+    except (TypeError, ValueError):
+        pass
+    return {
+        **data,
+        "_path": str(path),
+        "_port": actual_port,
+        "_fresh": fresh,
+        "_running": _watch_lock_held(path.parent / "watch.lock"),
+    }

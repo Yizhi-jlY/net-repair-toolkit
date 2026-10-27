@@ -56,6 +56,8 @@ def strip_block(text):
 directory.mkdir(parents=True, exist_ok=True, mode=0o700)
 directory.chmod(0o700)
 paths = [home / '.bashrc', home / '.profile', home / '.zshrc']
+# Bash skips .profile when either of these login files already exists.
+paths.extend(p for p in (home / '.bash_profile', home / '.bash_login') if p.exists())
 legacy = home / '.config/clash-tunnel/env.sh'
 if legacy.exists():
     paths.append(legacy)
@@ -74,6 +76,10 @@ if [ -n "${CODEX_NETWORK_PROXY:-}" ]; then
     [ "${HTTPS_PROXY:-}" = "$CODEX_NETWORK_PROXY" ] && unset HTTPS_PROXY
     [ "${all_proxy:-}" = "$CODEX_NETWORK_PROXY" ] && unset all_proxy
     [ "${ALL_PROXY:-}" = "$CODEX_NETWORK_PROXY" ] && unset ALL_PROXY
+    [ "${ws_proxy:-}" = "$CODEX_NETWORK_PROXY" ] && unset ws_proxy
+    [ "${wss_proxy:-}" = "$CODEX_NETWORK_PROXY" ] && unset wss_proxy
+    [ "${WS_PROXY:-}" = "$CODEX_NETWORK_PROXY" ] && unset WS_PROXY
+    [ "${WSS_PROXY:-}" = "$CODEX_NETWORK_PROXY" ] && unset WSS_PROXY
     [ "${no_proxy:-}" = 'localhost,127.0.0.1,::1' ] && unset no_proxy
     [ "${NO_PROXY:-}" = 'localhost,127.0.0.1,::1' ] && unset NO_PROXY
     :
@@ -84,6 +90,7 @@ if [ -r "$HOME/.config/codex-network/enabled" ] && \\
     export http_proxy='SCHEME://127.0.0.1:PORT'
     export https_proxy="$http_proxy" HTTP_PROXY="$http_proxy" HTTPS_PROXY="$http_proxy"
     export all_proxy="$http_proxy" ALL_PROXY="$http_proxy"
+    export ws_proxy="$http_proxy" wss_proxy="$http_proxy" WS_PROXY="$http_proxy" WSS_PROXY="$http_proxy"
     export no_proxy='localhost,127.0.0.1,::1' NO_PROXY='localhost,127.0.0.1,::1'
     export CODEX_NETWORK_ACTIVE=1 CODEX_NETWORK_PROXY="$http_proxy"
 fi

@@ -9,6 +9,7 @@ from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlparse, urlun
 
 from . import abc_local, cisco
 from .common import APP_DIR, run, save_config, tcp_open
+from .check_round import round_cached
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -80,7 +81,15 @@ def mark_awaiting_login(flag: bool = True) -> None:
     _CACHE["awaiting_user_login"] = bool(flag)
 
 
+@round_cached
 def link_info() -> dict:
+    try:
+        from .win32_net import get_primary_link
+        link = get_primary_link()
+        if link.get("present"):
+            return link
+    except Exception:
+        pass
     result = run(["powershell", "-NoProfile", "-Command", _PS_LINK], timeout=20)
     text = (result.stdout or "").strip().splitlines()
     line = next((x for x in reversed(text) if x.strip()), "")
@@ -457,23 +466,54 @@ def _drop_junk_query(url: str) -> str:
     return urlunparse((parsed.scheme, parsed.netloc, parsed.path or "/", parsed.params, urlencode(kept), ""))
 
 
+def _clean_glued_url(url: str) -> str:
+    """Repair accidental paste repetitions like https://domainhttp//domain/home/ or domain.cnhttp//..."""
+    raw = (url or "").strip().strip("《》<>\"'")
+    if not raw:
+        return ""
+    # Case 1: https://byyt.ecnu.edu.cnhttp//byyt.ecnu.edu.cn/home/
+    m = re.match(r"^(https?://[a-zA-Z0-9.-]+?)(https?[:/]+)([a-zA-Z0-9.-]+)(/.*)?$", raw, re.I)
+    if m:
+        first_prefix = m.group(1)
+        glued_proto = m.group(2)
+        second_host = m.group(3)
+        path = m.group(4) or "/"
+        scheme = "https" if "https" in (first_prefix[:6] + glued_proto).lower() else "http"
+        return f"{scheme}://{second_host}{path}"
+    # Case 2: glued in the middle without scheme prefix on second part
+    m2 = re.match(r"^(https?://[a-zA-Z0-9.-]+?)(?:https?)+/*([a-zA-Z0-9.-]+)?(/.*)?$", raw, re.I)
+    if m2:
+        base = m2.group(1)
+        tail_host = m2.group(2)
+        path = m2.group(3) or "/"
+        target_host = tail_host or base.split("://", 1)[1]
+        scheme = base.split("://", 1)[0]
+        return f"{scheme}://{target_host}{path}"
+    return raw
+
+
 def _extract_urls_from_text(text: str) -> list[str]:
     found: list[str] = []
-    for match in re.finditer(r"https?://[^\s<>\"'\]\)，。；、]+", text, re.I):
-        found.append(match.group(0).rstrip(".,;，。、)]}>\"'"))
+    # Strip common enclosing punctuation like 《 》
+    cleaned_text = (text or "").replace("《", " ").replace("》", " ")
+    for match in re.finditer(r"https?://[^\s<>\"'\]\)，。；、]+", cleaned_text, re.I):
+        token = match.group(0).rstrip(".,;，。、)]}>\"'《》")
+        token = _clean_glued_url(token)
+        found.append(token)
     if not found:
         host_re = (
             r"\b((?:\d{1,3}\.){3}\d{1,3}|"
             r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
             r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+)"
-            r"(?::\d{2,5})?(?:/[^\s<>\"']*)?"
+            r"(?::\d{2,5})?(?:/[^\s<>\"'《》]*)?"
         )
-        for match in re.finditer(host_re, text):
-            token = match.group(0).rstrip(".,;，。、)]}>\"'")
+        for match in re.finditer(host_re, cleaned_text):
+            token = match.group(0).rstrip(".,;，。、)]}>\"'《》")
             low = token.lower()
             if any(low.endswith(ext) for ext in (".exe", ".png", ".jpg", ".gif", ".css", ".js", ".zip", ".dll")):
                 continue
-            found.append("http://" + token)
+            token = _clean_glued_url("http://" + token)
+            found.append(token)
     seen: set[str] = set()
     out: list[str] = []
     for item in found:
@@ -830,14 +870,16 @@ def _looks_guest(ssid: str, name: str = "") -> bool:
 def _curl_https_baidu(proxy: str | None = None) -> tuple[bool, str]:
     cmd = [
         "curl.exe", "-sS", "-o", "NUL", "-w", "%{http_code}",
-        "--connect-timeout", "5", "--max-time", "8", "-A", UA,
+        "--connect-timeout", "3", "--max-time", "5", "-A", UA,
+        # Campus / guest Wi-Fi often blocks CRL and OCSP, which makes schannel fail every HTTPS probe.
+        "--ssl-no-revoke",
     ]
     if proxy:
         cmd += ["-x", proxy]
     else:
         cmd[1:1] = ["--noproxy", "*"]
     cmd.append("https://www.baidu.com/")
-    r = run(cmd, timeout=12)
+    r = run(cmd, timeout=8)
     token = (r.stdout or "").strip().splitlines()
     code = None
     if token:
@@ -847,7 +889,7 @@ def _curl_https_baidu(proxy: str | None = None) -> tuple[bool, str]:
             code = None
     if code is not None and 200 <= code < 600:
         via = f"代理 {proxy}" if proxy else "直连"
-        return True, f"百度 HTTPS {code}（{via}）"
+        return True, f"HTTPS {code}（{via}）"
     err = ((r.stderr or r.stdout or "timeout").strip().replace("\n", " "))[:80]
     return False, err or "百度 HTTPS 不通"
 
@@ -974,7 +1016,7 @@ def diagnose(log=None, cfg=None) -> dict:
     why = "、".join(blocked) if blocked else "旧网络配置"
     if online:
         info["status"] = "ok"
-        info["detail"] = f"{ssid} 已能打开百度，不是弹窗登录网"
+        info["detail"] = f"{ssid} 已联网，未弹出登录页"
     elif needs:
         info["status"] = "err"
         if leftover:
@@ -1071,19 +1113,27 @@ def _ping(host: str) -> bool:
 
 
 def _reset_wifi_dns(log) -> None:
-    r = run(
-        [
-            "powershell",
-            "-NoProfile",
-            "-Command",
-            "$skip = 'Cisco AnyConnect|Cisco Secure Client|TAP-Windows|Wintun|WireGuard|Loopback'; "
-            "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch $skip } | "
-            "ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ResetServerAddresses -EA SilentlyContinue }",
-        ],
-        timeout=20,
-    )
-    run(["ipconfig", "/flushdns"], timeout=15)
-    if r.returncode == 0:
+    link = link_info()
+    name = link.get("name")
+    ok = False
+    if name:
+        r = run(["netsh", "interface", "ip", "set", "dns", f"name={name}", "source=dhcp"], timeout=8)
+        ok = (r.returncode == 0)
+    if not ok:
+        r = run(
+            [
+                "powershell",
+                "-NoProfile",
+                "-Command",
+                "$skip = 'Cisco AnyConnect|Cisco Secure Client|TAP-Windows|Wintun|WireGuard|Loopback'; "
+                "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch $skip } | "
+                "ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ResetServerAddresses -EA SilentlyContinue }",
+            ],
+            timeout=15,
+        )
+        ok = (r.returncode == 0)
+    run(["ipconfig", "/flushdns"], timeout=10)
+    if ok:
         log("已把当前网卡 DNS 恢复成自动获取，并刷新缓存")
     else:
         log("已刷新 DNS 缓存。若登录页仍打不开，可在适配器里把 DNS 改回自动")

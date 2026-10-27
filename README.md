@@ -40,6 +40,52 @@
 
 两个都开「全局隧道」会抢默认路由，SSH 和 ChatGPT 会互相挤掉。
 
+## 服务器 Codex 无法登录 / Can't sign in
+
+在「服务器 Codex」卡片展开后点「登录帮助」，可以复制服务器登录命令。先修复隧道，再在服务器终端运行：
+
+```sh
+. "$HOME/.config/codex-network/env.sh"
+codex login --device-auth
+```
+
+按终端提示，在本机浏览器打开官方链接并输入一次性代码。设备代码登录需要在 ChatGPT 安全设置或工作区权限中启用。这是 [OpenAI 官方建议的远程服务器登录方式](https://developers.openai.com/codex/auth/#login-on-headless-devices)。浏览器里的账号验证仍需本人完成。
+
+如果采用普通浏览器登录，从本机另建 `ssh -L 1455:localhost:1455 你的SSH主机别名`，在该会话加载上面的环境文件，再运行 `codex login`。本机 1455 端口必须空闲。登录回调需要本地转发，现有 `ssh -R` 反向代理隧道不能代替它。
+
+- 已运行的 Codex 不会自动继承修复后的环境变量。在旧 SSH/tmux 会话重新加载 `env.sh` 后，退出并重新启动 Codex。Cursor / VS Code 远程插件需重启远端扩展宿主。
+- 工具探测模型接口、API 和登录服务，只验证匿名 HTTPS 请求。401/405 可以说明服务可达；403 可能涉及浏览器验证或节点限制。检查通过不等于账号登录成功，也不保证推理或 WebSocket 正常。
+- 新版会检查后台锁和检测时间，避免把旧的健康记录显示成当前正常，并汇总正在运行的 Codex 是否仍使用旧代理。
+- 后台仍在运行且近期网络探测通过时，显示“网络链路正常”。旧监控没有独立登录探测、或会话使用了其他代理路径，都只作说明，不据此要求重建隧道、重新登录或重启正在工作的 Codex。账号登录状态没有核验不等于账号异常。
+- 新版让后台监控和 HTTP 转发拥有独立的打包资源目录，避免关闭主界面后，后台因临时脚本被删除而持续断开。此修复遵循 [PyInstaller 的后台子进程要求](https://pyinstaller.org/en/stable/common-issues-and-pitfalls.html#using-sys-executable-to-spawn-subprocesses-that-outlive-the-application-process-implementing-application-restart)。
+
+开发验证：`python -m unittest discover -s tests`。
+
+## VS Code 远程 Codex：界面无法启动
+
+`Codex could not start / The extension could not start its user interface` 是扩展内嵌界面的启动提示，现有代理隧道修复不能代替这类检查。当前安装的扩展源码在 `renderer_ready_timeout` 时显示这段提示；模型后端与已有任务仍可能正常。
+
+打开「更多操作 → Codex 扩展界面无法启动…」，先点「只读检查」。它独立检查 Windows VS Code 的 Codex 包、服务器 `.vscode-server` / Insiders 扩展文件，以及有限范围的近期日志。只输出错误分类和路径，不输出日志原文或读取账号凭据。文件检查通过不等于界面已恢复；不会因此把网络卡片改成异常。
+
+- 「备份并重建本机界面缓存」：须先在任务结束后正常关闭 VS Code。只将可再生的 Cache、Code Cache、GPUCache、Service Worker 缓存改名备份，保留 User 目录、设置、登录与会话数据。进程状态无法确认时拒绝操作。
+- 「停止 Codex 并修复服务器扩展」：这是会中断任务的显式操作，点击时会显示 SSH 目标、实际登录用户名及 UID。确认用户名必须与服务器当前 UID 的系统账号精确一致；例如本机配置的 `jlyao`（UID 2019），不会把昵称 `jly` 当作另一个账号去匹配。仅向该 UID 下身份核验通过的 Codex 进程发送 SIGTERM；退出并复查后，直接用官方安装器覆盖安装 `openai.chatgpt` 的现有版本。按当前约定不创建备份，不复制、移动或主动删除原扩展目录，失败也不伪称可以自动回滚。不会停止其他用户、VS Code Server、Node、SSH 或代理。进程身份未知、系统不支持安全 pidfd 信号、退出超时或出现新 Codex 进程时，会停止流程，不扩大结束范围或发送 SIGKILL。
+- 普通只读检查以及原有受保护的扩展修复接口不会停止进程。停止会话授权只对应上述明确按钮，不会变成普通网络“一键修复”的全局配置。
+- 重装成功只表示扩展文件安装完成。任务结束后在 VS Code 执行 `Developer: Reload Window`，再打开侧栏验证；软件不会自动重载窗口。缓存或缺文件以外的兼容性、系统库、扩展本身缺陷仍可能需要进一步排查。
+
+只读命令行检查：`网络检修工具.exe --codex-ide-check`。扩展管理方式参考 [微软 VS Code CLI](https://code.visualstudio.com/docs/configure/command-line)，安装位置说明见 [Remote Development FAQ](https://code.visualstudio.com/docs/remote/faq)。
+
+## 检查耗时与专项复查
+
+操作记录会显示每个阶段的耗时，底部状态栏同步显示最近完成的阶段。修复执行、修复后验证和整个操作分别计时。
+
+同一轮检查共享网卡、VPN、进程、系统代理和端口采集结果；每次新检查及修复后复查都会重新采集。进程列表优先通过 Windows 的只读 Toolhelp 接口获取，失败时回退到原来的 `tasklist`，无需额外安装依赖。
+
+Codex、Cursor / SSH、Y 盘的专项修复只复查相关依赖。未复查的卡片会注明“含上次检查结果”并保留原检测时间。若发现网卡、DNS、VPN、TAP 或代理端口变化，则自动扩大为完整复查。修改系统代理、VPN、DNS、网页登录等影响较广的操作仍然完整复查。
+
+一次本机实测：完整检查从 **26.8 秒降至 10.7 秒**，Codex 专项复查约 **2.9 秒**；各轮进程列表和代理端口均仅采集一次。这是当时网络和系统负载下的观测值，外部网站响应、SSH 和系统接口异常仍会影响耗时。
+
+Windows 接口依据：[微软 Toolhelp 文档](https://learn.microsoft.com/en-us/windows/win32/api/tlhelp32/nf-tlhelp32-createtoolhelp32snapshot)。
+
 ## 本机开发
 
 ```bat
