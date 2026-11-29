@@ -66,13 +66,15 @@ def diagnose_local(profile: Path | None = None, extensions: Path | None = None) 
             'detail': '仅检查扩展文件与历史日志，未验证实际界面是否能打开。'}
 
 
-def remote_action(cfg: dict, action: str, log, *, expected_user: str | None = None) -> dict:
-    if action not in ('check', 'repair', 'repair-stop-codex', 'repair-stop-codex-no-backup'):
+def remote_action(cfg: dict, action: str, log, *, expected_user: str | None = None,
+                  expected_proxy: str | None = None) -> dict:
+    if action not in ('check', 'repair', 'repair-stop-codex', 'repair-stop-codex-no-backup',
+                      'restart-stale-network'):
         raise ValueError('Unsupported IDE operation')
     if not ssh_configured(cfg):
         return {'status': 'unconfigured', 'detail': '未配置 SSH 主机，已跳过服务器扩展检查。'}
     args = ['python3', '-', action]
-    if action == 'repair-stop-codex-no-backup':
+    if action in ('repair-stop-codex-no-backup', 'restart-stale-network'):
         target = ssh_target(cfg)
         expected_user = expected_user or (target.rsplit('@', 1)[0] if '@' in target else '')
         if not expected_user:
@@ -80,12 +82,19 @@ def remote_action(cfg: dict, action: str, log, *, expected_user: str | None = No
         if not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@-]*\$?', expected_user):
             raise ValueError('Invalid confirmed SSH username')
         args.append(expected_user)
+    if action == 'restart-stale-network':
+        expected_proxy = str(expected_proxy or '').strip()
+        if not re.fullmatch(r'(?:http|https|socks5h?)://127\.0\.0\.1:\d{1,5}', expected_proxy):
+            return {'status': 'blocked', 'detail': '当前 Codex 隧道代理地址无效，没有停止进程。'}
+        args.append(expected_proxy)
     script = (resource_dir() / 'tools/codex-ide-remote.py').read_text(encoding='utf-8')
     try:
-        result = ssh_run(cfg, args, timeout=35 if action == 'check' else 150, input_text=script)
+        result = ssh_run(cfg, args, timeout=35 if action in ('check', 'restart-stale-network') else 150,
+                         input_text=script)
     except (OSError, subprocess.TimeoutExpired):
         return {'status': 'failed' if action == 'check' else 'unknown',
-                'detail': 'SSH 操作未能完成；若已选择停止并修复，任务可能已经停止，安装结果尚未确认，请先重新检查，勿反复重试。'}
+                'detail': ('SSH 操作未能完成；会话是否已退出未知，请先重新检查。' if action == 'restart-stale-network'
+                           else 'SSH 操作未能完成；若已选择停止并修复，任务可能已经停止，安装结果尚未确认，请先重新检查，勿反复重试。')}
     for line in reversed((result.stdout or '').splitlines()):
         if line.startswith('NRT_IDE '):
             report = json.loads(line[len('NRT_IDE '):])

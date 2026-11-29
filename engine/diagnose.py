@@ -864,6 +864,10 @@ def _repair_all(cfg: dict, log, current_snap: dict | None = None) -> dict:
             log("—— 修复 Codex 隧道 ——")
             code, _ = codex_wrap.run_codex("repair", cfg, log, timeout=180)
             codex = _codex_repair_result(code)
+        elif (codex.get("transport_only")
+              and ((codex.get("runtime") or {}).get("needs_restart"))):
+            log("—— 刷新代理环境过期的 Codex 会话 ——")
+            codex = codex_wrap.restart_stale_codex_sessions(cfg, log)
         else:
             log("Codex 隧道正常或未启用，跳过")
         if _broken(y):
@@ -903,6 +907,10 @@ def _repair_lab_after_vpn(cfg: dict, log, snap: dict) -> dict:
         log("—— 修复 Codex 隧道 ——")
         code, _ = codex_wrap.run_codex("repair", cfg, log, timeout=180)
         codex = _codex_repair_result(code)
+    elif (codex.get("transport_only")
+          and ((codex.get("runtime") or {}).get("needs_restart"))):
+        log("—— 刷新代理环境过期的 Codex 会话 ——")
+        codex = codex_wrap.restart_stale_codex_sessions(cfg, log)
     if _broken(y):
         detail = str(y.get("detail") or "")
         if "SSHFS" in detail:
@@ -972,8 +980,16 @@ def _perform_single_repair(cfg: dict, key: str, log, snap: dict, lab: bool) -> N
     elif key == "codex":
         if not ssh_configured(cfg) or not cfg.get("codex_enabled"):
             log("未启用 Codex 或未填写 SSH，跳过")
+        elif ((snap.get("codex") or {}).get("transport_only")
+              and ((snap.get("codex") or {}).get("runtime") or {}).get("needs_restart")):
+            log("—— 只刷新代理环境已过期的 Codex 会话，不重建当前健康隧道 ——")
+            result = codex_wrap.restart_stale_codex_sessions(cfg, log)
+            if result.get("status") not in ("stopped", "no_changes"):
+                log("Codex 会话刷新未完成：" + str(result.get("detail") or result.get("status") or "状态未知"))
         else:
-            codex_wrap.run_codex("repair", cfg, log, timeout=180)
+            code, _ = codex_wrap.run_codex("repair", cfg, log, timeout=180)
+            if code != 0:
+                log("隧道未确认健康，本次没有停止任何 Codex 会话。")
     elif key == "ydrive":
         ydrive.mount(cfg, log)
     else:
@@ -1042,7 +1058,11 @@ def _repair_one(cfg: dict, key: str, log, current_snap: dict | None = None) -> d
         if key in ("abc_gpt", "dorm_vpn", "cursor_ssh", "antigravity"):
             item = {"status": "warn", "detail": ""}
     status = item.get("status") or "na"
-    if status in ("ok", "na"):
+    stale_codex_sessions = bool(
+        key == "codex" and item.get("transport_only")
+        and ((item.get("runtime") or {}).get("needs_restart"))
+    )
+    if status in ("ok", "na") and not stale_codex_sessions:
         log(f"{title} 当前是「{_mark(status)}」，不改配置")
         snap["repair"] = {"skipped": True, "key": key}
         return snap

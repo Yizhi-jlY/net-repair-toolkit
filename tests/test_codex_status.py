@@ -128,7 +128,7 @@ class CodexStatusTests(unittest.TestCase):
     def test_degraded_repair_exit_is_not_ok(self) -> None:
         self.assertEqual(diagnose._codex_repair_result(2)["status"], "warn")
 
-    def test_transport_only_problem_gives_login_instructions_without_repair_loop(self) -> None:
+    def test_transport_only_with_stale_session_offers_targeted_restart(self) -> None:
         scope = {
             "lab_services": True,
             "need_campus_with_chatgpt": False,
@@ -153,13 +153,14 @@ class CodexStatusTests(unittest.TestCase):
         with mock.patch.object(problems.roles, "effective_scope", return_value=scope):
             rows = problems.from_snapshot(cfg, snap)
         item = next(row for row in rows if row["key"] == "codex")
-        self.assertFalse(item["actionable"])
+        self.assertTrue(item["actionable"])
+        self.assertEqual(item["button"], "刷新过期会话")
+        self.assertTrue(item["confirm"])
         self.assertEqual(item['extra_button'], '登录帮助')
-        self.assertEqual(item['user_status'], 'ok')
-        self.assertNotIn('codex', problems.actionable_keys(rows))
-        self.assertNotIn(item['user_status'], problems.ACTION_STATUSES)
-        self.assertIn('无需操作', item['next_action'])
-        self.assertFalse(any('需重启' in line for line in item['evidence']))
+        self.assertEqual(item['user_status'], 'need_action')
+        self.assertIn('codex', problems.actionable_keys(rows))
+        self.assertIn('任务会中断', item['next_action'])
+        self.assertIn('代理环境过期', item['repair_plan'][0])
 
     def test_unverified_health_does_not_hide_actual_failures(self) -> None:
         cases = [

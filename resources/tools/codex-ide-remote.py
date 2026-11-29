@@ -267,6 +267,104 @@ def inspect_codex_processes(proc_root=PROC_ROOT):
     return {key: result[key] for key in ("status", "count", "stop_safe")}
 
 
+def _stale_network_codex_records(expected_proxy, proc_root=PROC_ROOT):
+    """Select only same-UID Codex processes with missing or outdated proxy env."""
+    if not hasattr(os, "getuid"):
+        return None, {"status": "unknown", "count": None, "records": [], "stop_safe": False}
+    try:
+        entries = list(Path(proc_root).iterdir())
+    except OSError:
+        return None, {"status": "unknown", "count": None, "records": [], "stop_safe": False}
+    records = []
+    uncertain = False
+    uid = os.getuid()
+    for process in entries:
+        if not process.name.isdigit():
+            continue
+        try:
+            if process.stat().st_uid != uid:
+                continue
+            # Helper processes such as codex-code-mode-host are not Codex sessions.
+            if (process / "comm").read_text(encoding="utf-8", errors="replace").strip() != "codex":
+                continue
+        except FileNotFoundError:
+            continue
+        except OSError:
+            uncertain = True
+            continue
+        classification, record = _read_codex_candidate(process, uid)
+        if classification == "candidate":
+            records.append(record)
+        elif classification == "unknown":
+            uncertain = True
+    scan = {"status": "unknown" if uncertain else ("active" if records else "idle"),
+            "count": None if uncertain else len(records), "records": records,
+            "stop_safe": not uncertain}
+    if uncertain:
+        return None, scan
+    stale = []
+    unreadable = 0
+    for record in scan["records"]:
+        process = Path(proc_root) / str(record["pid"])
+        try:
+            raw = (process / "environ").read_bytes()
+            env = dict(part.split(b"=", 1) for part in raw.split(b"\0") if b"=" in part)
+        except (OSError, ValueError):
+            unreadable += 1
+            continue
+        proxy = (env.get(b"https_proxy") or env.get(b"HTTPS_PROXY") or
+                 env.get(b"all_proxy") or env.get(b"ALL_PROXY") or b"").decode(errors="replace")
+        bypass = (env.get(b"no_proxy") or env.get(b"NO_PROXY") or b"").decode(errors="replace")
+        bypasses_openai = any(
+        item.strip().lstrip("*.").lower() in ("*", "openai.com", "auth.openai.com", "chatgpt.com")
+            for item in bypass.split(",")
+        )
+        if proxy != expected_proxy or bypasses_openai:
+            stale.append(record)
+    return (None if unreadable else stale), scan
+
+
+def restart_stale_network_codex(expected_user, expected_proxy):
+    """Stop only this SSH user's Codex processes whose network env is stale."""
+    try:
+        import pwd
+        actual_user = pwd.getpwuid(os.getuid()).pw_name
+    except (ImportError, AttributeError, KeyError, OSError):
+        return {"status": "blocked", "reason": "user_identity_unknown",
+                "detail": "无法确认 SSH 用户身份，没有停止进程。"}
+    if not expected_user or actual_user != expected_user:
+        return {"status": "blocked", "reason": "user_identity_mismatch",
+                "detail": "SSH 登录用户与确认的用户不一致，没有停止进程。"}
+    match = re.fullmatch(r"(?:http|https|socks5h?)://127\.0\.0\.1:(\d{1,5})", expected_proxy or "")
+    if not match or not 1024 < int(match.group(1)) < 65536:
+        return {"status": "blocked", "reason": "proxy_identity_invalid",
+                "detail": "当前隧道代理地址无效，没有停止进程。"}
+    records, scan = _stale_network_codex_records(expected_proxy)
+    if records is None:
+        return {"status": "blocked", "reason": "process_state_unknown",
+                "detail": "无法安全确认所有 Codex 进程的网络环境，没有停止进程。"}
+    if not records:
+        return {"status": "no_changes", "detail": "没有发现代理环境过期的 Codex 进程。",
+                "runtime": {"codex_processes": scan["count"], "matching_proxy": scan["count"],
+                            "needs_restart": 0, "unreadable": 0}}
+    if not _pidfd_available():
+        return {"status": "blocked", "reason": "pidfd_unavailable",
+                "detail": "系统不支持安全的进程身份绑定信号，没有停止进程。"}
+    stopped, summary = _terminate_codex_records(records)
+    remaining, after = _stale_network_codex_records(expected_proxy)
+    if not stopped or remaining is None:
+        return {"status": "partial", "reason": summary["status"],
+                "detail": "部分过期 Codex 会话未能安全退出；没有扩大停止范围。",
+                "stop_summary": summary}
+    return {
+        "status": "stopped",
+        "detail": f"已停止 {summary['stopped_count']} 个代理环境过期的 Codex 会话。请在 VS Code 重新加载窗口，或在原终端重新打开 Codex。",
+        "stop_summary": summary,
+        "runtime": {"codex_processes": after["count"], "matching_proxy": after["count"] - len(remaining),
+                    "needs_restart": len(remaining), "unreadable": 0},
+    }
+
+
 def _pidfd_available():
     return callable(getattr(os, "pidfd_open", None)) and callable(getattr(signal, "pidfd_send_signal", None))
 
@@ -984,9 +1082,14 @@ def main(argv=None):
             result = repair(stop_codex=True)
         elif action == "repair-stop-codex-no-backup":
             result = repair_without_backup(expected_user=argv[1] if len(argv) > 1 else None)
+        elif action == "restart-stale-network":
+            result = restart_stale_network_codex(
+                expected_user=argv[1] if len(argv) > 1 else None,
+                expected_proxy=argv[2] if len(argv) > 2 else None,
+            )
         else:
             result = {"status": "error", "reason": "unsupported_action",
-                      "detail": "Use check, repair, repair-stop-codex, or repair-stop-codex-no-backup."}
+                      "detail": "Unsupported remote Codex operation."}
     except Exception:
         result = {"status": "error", "reason": "unexpected_error",
                   "detail": "The remote IDE check could not be completed safely."}

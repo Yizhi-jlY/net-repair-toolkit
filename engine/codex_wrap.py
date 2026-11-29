@@ -363,6 +363,45 @@ def run_codex(mode: str, cfg: dict, log, timeout: int = 180) -> tuple[int, str]:
     return r.returncode, out
 
 
+def restart_stale_codex_sessions(cfg: dict, log) -> dict:
+    """Stop only same-user Codex processes using an obsolete tunnel proxy."""
+    state = codex_status_record(cfg)
+    if not state or state.get("status") not in ("healthy", "ok") or not state.get("_running") or not state.get("_fresh"):
+        return {"status": "blocked", "detail": "Codex 隧道未处于近期健康状态；先修复并确认网络后再刷新会话。"}
+    remote_proxy = str(state.get("remote_proxy") or "").strip()
+    runtime = state.get("runtime") or {}
+    if not runtime.get("needs_restart"):
+        return {"status": "no_changes", "detail": "没有发现需要刷新的 Codex 会话。"}
+
+    from . import codex_ide
+
+    try:
+        user_result = ssh_run(cfg, ["id", "-un"], timeout=12)
+        expected_user = (user_result.stdout or "").strip().splitlines()[-1]
+    except (OSError, IndexError, subprocess.TimeoutExpired):
+        return {"status": "blocked", "detail": "无法确认当前 SSH 用户，没有停止 Codex 会话。"}
+    report = codex_ide.remote_action(
+        cfg, "restart-stale-network", log, expected_user=expected_user,
+        expected_proxy=remote_proxy,
+    )
+    fresh_runtime = report.get("runtime") if isinstance(report, dict) else None
+    if fresh_runtime:
+        path = local_codex_status_file(cfg)
+        if path:
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    data["runtime"] = fresh_runtime
+                    temp = path.with_name(path.name + ".session.tmp")
+                    temp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+                    temp.replace(path)
+            except (OSError, ValueError, TypeError):
+                pass
+    if report.get("detail"):
+        log(str(report["detail"]))
+    return report
+
+
 def diagnose_ssh(cfg: dict, log) -> dict:
     if not ssh_configured(cfg):
         return {"status": "na", "detail": "未配置 SSH（选填）"}

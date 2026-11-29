@@ -92,7 +92,8 @@ PLANS = {
         "effects": [
             "在本机建立到实验室服务器的 Codex 隧道",
             "会先断开旧隧道再重建，约几秒",
-            "修复只重建隧道，不动服务器上已开的终端；Cursor 连不上就重启 Cursor 再试",
+            "如发现当前 SSH 用户的 Codex 进程仍使用旧代理，只停止这些过期会话以便重新启动",
+            "过期会话中的任务会中断；不会停止其他用户、SSH、代理隧道或 VS Code Server",
             "提示：首次使用需在服务器终端运行 codex login --device-auth",
         ],
     },
@@ -644,6 +645,23 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
                     f"有 {runtime['needs_restart']} 个会话的代理环境与本工具不同，"
                     "可能使用其他网络路径；不能据此判断故障，任务正常时无需处理。"
                 )
+            if cdx.get("transport_only") and st == "ok":
+                count = int(runtime.get("needs_restart") or 0)
+                codex.update({
+                    "status": "warn",
+                    "user_status": "need_action",
+                    "reason_short": f"发现 {count} 个 Codex 会话仍使用旧或缺失的代理设置。",
+                    "detail": f"网络隧道正常，但 {count} 个正在运行的会话没有使用当前隧道。",
+                    "button": "刷新过期会话",
+                    "next_action": "点击后只会停止代理环境过期的 Codex 进程；对应会话中的任务会中断。",
+                    "repair_plan": [
+                        "确认当前 SSH 用户和会话代理状态，只停止代理设置过期的 Codex 进程",
+                        "这些会话中的运行任务会中断；VS Code 扩展会话需重载窗口，终端会话需重新运行 Codex",
+                        "不会停止其他用户、SSH、代理隧道或 VS Code Server，也不会改动账号文件",
+                    ],
+                    "actionable": True,
+                    "confirm": True,
+                })
 
         if not cfg.get("ydrive_enabled"):
             ydrive = _lab_unused("ydrive", "未启用 Y 盘。")
