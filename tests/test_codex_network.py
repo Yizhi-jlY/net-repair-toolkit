@@ -14,6 +14,15 @@ spec.loader.exec_module(network)
 
 
 class CodexNetworkTests(unittest.TestCase):
+    def test_auto_binding_survives_saved_identity_reload(self):
+        cfg = json.loads((SCRIPT.parent / 'codex-network.default.json').read_text())
+        cfg['bind_address'] = 'auto'
+        with tempfile.TemporaryDirectory() as folder, patch.dict(os.environ, {'LOCALAPPDATA': folder}):
+            path = Path(folder) / 'network.json'
+            path.write_text(json.dumps(cfg), encoding='utf-8')
+            network.remember_config(cfg, path)
+            self.assertEqual(network.tracked_config(cfg, path)['bind_address'], 'auto')
+
     def test_frozen_watchdog_has_independent_resources_and_startup_token(self):
         store = Mock()
         store.read.side_effect = lambda: {
@@ -35,7 +44,7 @@ class CodexNetworkTests(unittest.TestCase):
         self.assertEqual(store.read.call_count, 1)
 
     def test_explicit_ssh_user_is_passed_to_openssh(self):
-        cfg = {'ssh_user': 'test-user', 'bind_address': '0.0.0.0'}
+        cfg = {'ssh_host': 'lab', 'ssh_user': 'test-user', 'bind_address': '10.0.0.1'}
         with patch.object(network.shutil, 'which', return_value='ssh'):
             args = network.ssh_args(cfg)
         index = args.index('-l')

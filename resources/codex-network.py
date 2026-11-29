@@ -135,7 +135,14 @@ def discover_proxies(cfg, previous=None):
             candidates.append(candidate)
     if previous and normalize_proxy(previous):
         candidates.append(normalize_proxy(previous))
-    for port in (*cfg.get('extra_proxy_ports', []), *COMMON_PORTS):
+    dynamic_ports = []
+    if os.name == 'nt':
+        try:
+            from engine.ports import discover
+            dynamic_ports = discover(force=True).extra_ports()
+        except (ImportError, OSError, RuntimeError, subprocess.SubprocessError):
+            pass
+    for port in (*dynamic_ports, *cfg.get('extra_proxy_ports', []), *COMMON_PORTS):
         if open_port('127.0.0.1', port):
             candidates.extend((f'http://127.0.0.1:{port}', f'socks5h://127.0.0.1:{port}'))
     return list(dict.fromkeys(candidates))
@@ -622,7 +629,7 @@ def tracked_config(cfg, config_path):
         raise ValueError('Invalid host in network identity index')
     if type(saved['remote_port']) is not int or not 1024 < saved['remote_port'] < 65536:
         raise ValueError('Invalid port in network identity index')
-    if not re.fullmatch(r'[A-Fa-f0-9:.]+', saved['bind_address']):
+    if saved['bind_address'] != 'auto' and not re.fullmatch(r'[A-Fa-f0-9:.]+', saved['bind_address']):
         raise ValueError('Invalid bind address in network identity index')
     user = saved.get('ssh_user', cfg.get('ssh_user', ''))
     if not isinstance(user, str) or (user and not re.fullmatch(r'[A-Za-z0-9_][A-Za-z0-9_.@-]*\$?', user)):

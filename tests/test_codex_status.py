@@ -40,7 +40,19 @@ class CodexStatusTests(unittest.TestCase):
             with mock.patch.dict(codex_wrap.os.environ, {"LOCALAPPDATA": tmp}):
                 self.assertEqual(codex_wrap.local_codex_status_file(cfg), old)
                 old.unlink()
-                self.assertEqual(codex_wrap.local_codex_status_file(cfg, 17990), new)
+                self.assertIsNone(codex_wrap.local_codex_status_file(cfg, 17990))
+
+    def test_live_watchdog_beats_discovered_stopped_port(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'CodexNetwork'
+            for port in (17990, 17991):
+                folder = root / f'lab-{port}'
+                folder.mkdir(parents=True)
+                (folder / 'status.json').write_text('{}')
+            cfg = {'ssh_host': 'lab', 'codex_discovered_port': 17990}
+            with mock.patch.dict(codex_wrap.os.environ, {'LOCALAPPDATA': tmp}), \
+                 mock.patch.object(codex_wrap, '_watch_lock_held', side_effect=lambda p: p.parent.name == 'lab-17991'):
+                self.assertEqual(codex_wrap.local_codex_status_file(cfg), root / 'lab-17991/status.json')
 
     def test_record_rejects_stale_health_and_uses_os_lock(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -62,7 +74,7 @@ class CodexStatusTests(unittest.TestCase):
                 )
             self.assertFalse(record["_fresh"])
             self.assertTrue(record["_running"])
-            lock_check.assert_called_once_with(folder / "watch.lock")
+            lock_check.assert_called_with(folder / "watch.lock")
 
     def test_healthy_transport_is_ok_without_claiming_account_login(self) -> None:
         record = {
@@ -160,7 +172,7 @@ class CodexStatusTests(unittest.TestCase):
         self.assertEqual(item['user_status'], 'need_action')
         self.assertIn('codex', problems.actionable_keys(rows))
         self.assertIn('任务会中断', item['next_action'])
-        self.assertIn('代理环境过期', item['repair_plan'][0])
+        self.assertIn('代理设置过期', item['repair_plan'][0])
 
     def test_unverified_health_does_not_hide_actual_failures(self) -> None:
         cases = [

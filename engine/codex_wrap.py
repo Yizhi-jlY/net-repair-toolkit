@@ -421,14 +421,19 @@ def local_codex_status_file(cfg: dict, port: int | None = None) -> Path | None:
     if not host:
         return None
     root = Path(os.environ.get("LOCALAPPDATA", "")) / "CodexNetwork"
+    candidates = [path for path in root.glob(f"{host}-*/status.json") if path.is_file()]
+    if not candidates:
+        return None
+    if port is not None:
+        return next((path for path in candidates if path.parent.name == f"{host}-{port}"), None)
+    running = [path for path in candidates if _watch_lock_held(path.parent / "watch.lock")]
+    if running:
+        return max(running, key=lambda path: path.stat().st_mtime)
     discovered = parse_optional_port(cfg.get("codex_discovered_port"))
     if discovered:
         path = root / f"{host}-{discovered}" / "status.json"
         if path.is_file():
             return path
-    candidates = [path for path in root.glob(f"{host}-*/status.json") if path.is_file()]
-    if not candidates:
-        return None
     return max(candidates, key=lambda path: path.stat().st_mtime)
 
 
