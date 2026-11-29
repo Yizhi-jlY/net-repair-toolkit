@@ -1,6 +1,30 @@
 $ErrorActionPreference = 'Stop'
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
+$RootFull = [IO.Path]::GetFullPath($Root).TrimEnd('\')
+$BuildOutputDirs = @($RootFull, (Join-Path $RootFull 'dist'), (Join-Path $RootFull 'release'))
+$KnownExePaths = @()
+foreach ($directory in $BuildOutputDirs) {
+  if (Test-Path -LiteralPath $directory) {
+    $KnownExePaths += Get-ChildItem -LiteralPath $directory -Force -File -Filter '*.exe' |
+      ForEach-Object { [IO.Path]::GetFullPath($_.FullName) }
+  }
+}
+$RunningTools = Get-CimInstance Win32_Process | Where-Object {
+  $_.ExecutablePath -and
+  ([IO.Path]::GetFullPath($_.ExecutablePath) -in $KnownExePaths)
+}
+foreach ($item in $RunningTools) {
+  $process = Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue
+  if (-not $process) { continue }
+  Write-Host "Closing running toolkit EXE: $($item.ExecutablePath)"
+  try { [void]$process.CloseMainWindow() } catch {}
+  try { $process.WaitForExit(8000) | Out-Null } catch {}
+  if (-not $process.HasExited) {
+    Stop-Process -Id $item.ProcessId -ErrorAction Stop
+    Wait-Process -Id $item.ProcessId -Timeout 10 -ErrorAction Stop
+  }
+}
 $py = 'C:\Users\yjl18\AppData\Local\Programs\Python\Python313\python.exe'
 if (-not (Test-Path $py)) { $py = 'python' }
 & $py -m pip install -q -r requirements.txt
@@ -51,6 +75,21 @@ if (-not (Test-Path $exe)) {
   $exe = Join-Path $Root 'dist\NetRepairToolkit\NetRepairToolkit.exe'
 }
 if (-not (Test-Path $exe)) { throw "build failed, exe missing" }
-New-Item -ItemType Directory -Force -Path (Join-Path $Root 'release') | Out-Null
 & $py (Join-Path $Root 'copy_release.py')
-Write-Host "exe: $exe"
+if ($LASTEXITCODE -ne 0) { throw "Copying the built EXE failed; close any running toolkit EXE and retry." }
+$canonicalItem = Get-ChildItem -LiteralPath $Root -File -Filter '*.exe' |
+  Where-Object { $_.Name -ne 'NetRepairToolkit.exe' } |
+  Select-Object -First 1
+if (-not $canonicalItem) { throw "Canonical toolkit EXE was not found in the workspace root." }
+$canonical = [IO.Path]::GetFullPath($canonicalItem.FullName)
+$rootPrefix = $RootFull + '\'
+Get-ChildItem -LiteralPath $Root -Force -Recurse -File -Filter '*.exe' | ForEach-Object {
+  $candidate = [IO.Path]::GetFullPath($_.FullName)
+  if (-not $candidate.StartsWith($rootPrefix, [StringComparison]::OrdinalIgnoreCase)) {
+    throw "Refusing to clean an EXE outside the workspace: $candidate"
+  }
+  if (-not $candidate.Equals($canonical, [StringComparison]::OrdinalIgnoreCase)) {
+    Remove-Item -LiteralPath $candidate -Force -ErrorAction Stop
+  }
+}
+Write-Host "Only retained toolkit EXE: $canonical"

@@ -4,7 +4,7 @@
 
 ## 分享给同学
 
-**只发这一个文件即可：** `网络检修工具.exe`（本目录或 `release\` 里）
+**只发根目录这一个文件：** `网络检修工具.exe`。打包后不会保留 `dist` 或 `release` 中的副本。
 
 - 不包含任何人的 SSH 私钥或账号。
 - 没有实验室服务器的同学：直接双击即可。首页没有场景选择，也不会出现 SSH / Cursor / Codex / Y 盘。
@@ -101,10 +101,7 @@ python -m pip install -r requirements.txt
 powershell -ExecutionPolicy Bypass -File build_exe.ps1
 ```
 
-打包结果：
-
-- `dist\NetRepairToolkit.exe`（内部名，避免中文打包编码问题）
-- 复制为同目录 `网络检修工具.exe` 和 `release\网络检修工具.exe`
+打包结果：根目录唯一的 `网络检修工具.exe`。打包脚本会先关闭工作区内正在运行的本工具，再删除中间 EXE 和旧副本。
 
 图标：`assets\app.ico`。改图标后重新执行 `build_exe.ps1`。
 
