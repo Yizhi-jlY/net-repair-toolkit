@@ -121,11 +121,11 @@ def _codex_status(cfg: dict) -> dict:
     return {"status": "warn", "detail": f"端口 {used} {raw or '状态未知'}", "actual_port": used}
 
 
-def _curl(url: str, timeout: int = 5, proxy: str | None = None) -> tuple[int | None, float | None, str]:
+def _curl(url: str, timeout: int = 8, proxy: str | None = None) -> tuple[int | None, float | None, str]:
     cmd = [
-        "curl.exe", "-sS", "-L", "--max-redirs", "3", "-A", UA,
+        "curl.exe", "-sS", "-I", "-L", "--max-redirs", "3", "-A", UA,
         "-o", "NUL", "-w", "%{http_code} %{time_total}",
-        "--connect-timeout", "2.5", "--max-time", str(timeout),
+        "--connect-timeout", "4", "--max-time", str(timeout),
         # Blocked CRL and OCSP endpoints would otherwise read as "site unreachable".
         "--ssl-no-revoke",
     ]
@@ -165,7 +165,7 @@ def _site_status(code: int | None, err: str, key: str = "") -> str:
 
 
 def _probe_single_url(url: str, proxy: str | None, key: str) -> dict:
-    code, sec, err = _curl(url, timeout=5, proxy=proxy)
+    code, sec, err = _curl(url, timeout=8, proxy=proxy)
     return {"code": code, "sec": sec, "err": err, "url": url}
 
 
@@ -340,7 +340,10 @@ def repair_ecnu_portal(cfg: dict, log) -> dict:
 
 def _attach_view(cfg: dict, out: dict, cap: dict) -> dict:
     if "ecnu_portal" not in out:
-        out["ecnu_portal"] = check_ecnu_portal(link=cap.get("link"))
+        out["ecnu_portal"] = (
+            {"status": "na", "detail": "Wi-Fi 直连模式不检查校园网"}
+            if roles.wifi_only(cfg) else check_ecnu_portal(link=cap.get("link"))
+        )
     summary = captive.summarize(cap)
     out["network_summary"] = summary
     out["captive_info"] = cap
@@ -452,7 +455,10 @@ def lightweight_check(cfg: dict, log) -> dict:
         "problems": [],
         "network_summary": summary,
     }
-    out["ecnu_portal"] = timed_call("校园网直连", log, check_ecnu_portal, link=cap.get("link"))
+    out["ecnu_portal"] = (
+        {"status": "na", "detail": "Wi-Fi 直连模式不检查校园网"}
+        if roles.wifi_only(cfg) else timed_call("校园网直连", log, check_ecnu_portal, link=cap.get("link"))
+    )
     return _attach_view(cfg, out, cap)
 
 
@@ -466,7 +472,7 @@ def _local_status(cfg: dict, log, cap: dict, found, lab: bool) -> dict:
         log("校园 VPN: " + campus["detail"])
     else:
         campus = {"status": "na", "detail": "未启用校园 VPN 检查"}
-        log("未启用实验室校园 VPN 检查，跳过 AnyConnect / SSH 绑定")
+        log("未启用实验室校园 VPN 检查，跳过 aTrust / SSH 绑定")
     if lab and ssh_configured(cfg):
         need, bind_now = cisco.bind_needs_repair(cfg)
         if need:
@@ -484,9 +490,9 @@ def _local_status(cfg: dict, log, cap: dict, found, lab: bool) -> dict:
     if not abc_exe:
         abc = {"status": "na", "detail": "未安装 FastABC"}
     elif campus_info.get("up") and tap and not socks:
-        abc = {"status": "warn", "detail": "AnyConnect+ABC 全局 TAP 冲突，请改 ABC 为代理/规则模式"}
+        abc = {"status": "warn", "detail": "校园 VPN+ABC 全局 TAP 冲突，请改 ABC 为代理/规则模式"}
     elif campus_info.get("up") and socks:
-        abc = {"status": "ok", "detail": f"代理分流：校园网走 AnyConnect，ChatGPT 走 SOCKS5（端口 {socks}）"}
+        abc = {"status": "ok", "detail": f"代理分流：校园网走 {(campus_info.get('client') or '校园 VPN')}，ChatGPT 走 SOCKS5（端口 {socks}）"}
     elif tap:
         abc = {"status": "ok", "detail": "TAP 全局隧道已连接"}
     elif socks and running:
@@ -643,6 +649,25 @@ def _snapshot(cfg: dict, log, *, previous: dict | None = None, checks: set[str] 
         _verification(out, None, CHECK_CARDS & out.keys())
         return out
 
+    if roles.wifi_only(cfg):
+        log(f"{label} · 只检查电脑 Wi-Fi 与外网网页，不接 VPN / 校园网 / FastABC")
+        skip = {"status": "na", "detail": "Wi-Fi 直连模式不检查"}
+        out = {
+            "abc": {"status": "na", "detail": "Wi-Fi 直连模式不检查 FastABC"},
+            "proxy": {"status": "na", "detail": "Wi-Fi 直连模式不改本机代理"},
+            "antigravity": {"status": "na", "detail": "Wi-Fi 直连模式不检查 Antigravity"},
+            "campus": {"status": "na", "detail": "Wi-Fi 直连模式不检查校园 VPN"},
+            "ssh": dict(skip), "cursor": dict(skip), "codex": dict(skip), "ydrive": dict(skip),
+            "captive": {"status": cap.get("status") or "na", "detail": cap.get("detail") or ""},
+            "ecnu_portal": {"status": "na", "detail": "Wi-Fi 直连模式不检查校园网"},
+            "tap": False, "socks": None, "http": None,
+            "sites": _empty_sites("Wi-Fi 直连模式不探测 ChatGPT / 谷歌学术"),
+            "probes": {}, "profile": profile, "lab": False, "profile_label": label,
+            "captive_info": cap, "steps": [], "flow": "", "light": False,
+        }
+        _verification(out, None, CHECK_CARDS & out.keys())
+        return _attach_view(cfg, out, cap)
+
     found = timed_call("本机代理端口", log, portscan.discover)
     local = timed_call("本机代理与 VPN 状态", log, _local_status, cfg, log, cap, found, lab)
     if previous is not None and _network_changed(previous, cap, local):
@@ -748,6 +773,8 @@ def _repair_all(cfg: dict, log, current_snap: dict | None = None) -> dict:
         log("======== 先检查当前需要处理的问题 ========")
         snap = snapshot(cfg, log)
     lab = bool(snap.get("lab"))
+    if roles.wifi_only(cfg):
+        log("Wi-Fi 直连模式：只处理电脑 Wi-Fi 与网页登录，不启动校园 VPN / FastABC。")
     items = snap.get("problems") or []
     for item in items:
         if not item.get("visible"):
@@ -787,7 +814,7 @@ def _repair_all(cfg: dict, log, current_snap: dict | None = None) -> dict:
     want_lab_fix = any(k in todo_keys for k in ("cursor_ssh", "codex", "ydrive", "dorm_vpn"))
 
     if want_lab_fix and lab and ssh_configured(cfg) and cfg.get("cursor_ssh_enabled", True):
-        log("—— 同步 Cursor SSH 绑定（热点 + AnyConnect）——")
+        log("—— 同步 Cursor SSH 绑定（热点 + 校园 VPN）——")
         cursor_ssh.apply_local_settings(cfg, log)
     elif not lab:
         log("未启用实验室服务，不改 Cursor / ~/.ssh")
@@ -822,7 +849,7 @@ def _repair_all(cfg: dict, log, current_snap: dict | None = None) -> dict:
             log("实验室项未启用，跳过 SSH / Cursor / Codex / Y 盘")
     elif ssh.get("status") == "err":
         if (snap.get("campus") or {}).get("status") != "ok":
-            log("SSH 不通。宿舍请先打开 Cisco Secure Client；ChatGPT 仍走 FastABC。")
+            log("SSH 不通。宿舍请先打开 aTrust 并登录；ChatGPT 仍走 FastABC。")
         else:
             log("SSH 不通，跳过 Codex / Y 盘")
         if _broken(cursor):
@@ -933,7 +960,7 @@ def _perform_single_repair(cfg: dict, key: str, log, snap: dict, lab: bool) -> N
     elif key in ("antigravity",):
         antigravity_diag.repair_antigravity(cfg, log)
     elif key in ("campus", "dorm_vpn"):
-        log("宿舍/校外：校园网走 Cisco，ChatGPT 走 FastABC 代理模式（不要全局 TAP）")
+        log("宿舍/校外：校园网走 aTrust，ChatGPT 走 FastABC 代理模式（不要全局 TAP）")
         cisco.launch_cisco(log)
         abc_local.repair_abc(cfg, log)
         abc_local.ensure_chatgpt_client(cfg, log)

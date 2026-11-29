@@ -46,7 +46,7 @@ TRACKING_KEYS = frozenset({
 })
 
 _PS_LINK = r"""
-$skip = 'Cisco AnyConnect|Cisco Secure Client|TAP-Windows|Wintun|WireGuard|Loopback|Bluetooth|vEthernet|Pseudo|VMware|Hyper-V|VirtualBox'
+$skip = 'aTrust|Sangfor|Cisco AnyConnect|Cisco Secure Client|TAP-Windows|Wintun|WireGuard|Loopback|Bluetooth|vEthernet|Pseudo|VMware|Hyper-V|VirtualBox'
 $up = @(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch $skip })
 $wifi = @($up | Where-Object { $_.MediaType -match '802.11' -or $_.InterfaceDescription -match 'Wi-Fi|Wireless|WLAN|802.11' })
 $a = $null
@@ -947,7 +947,8 @@ def blockers() -> list[str]:
         found.append("FastABC 仍在运行")
     campus = cisco.cisco_status()
     if campus.get("up"):
-        found.append(f"校园 VPN {campus.get('ip') or ''}".strip())
+        client = campus.get("client") or "校园 VPN"
+        found.append(f"{client} {campus.get('ip') or ''}".strip())
     return found
 
 
@@ -1125,7 +1126,7 @@ def _reset_wifi_dns(log) -> None:
                 "powershell",
                 "-NoProfile",
                 "-Command",
-                "$skip = 'Cisco AnyConnect|Cisco Secure Client|TAP-Windows|Wintun|WireGuard|Loopback'; "
+                "$skip = 'aTrust|Sangfor|Cisco AnyConnect|Cisco Secure Client|TAP-Windows|Wintun|WireGuard|Loopback'; "
                 "Get-NetAdapter | Where-Object { $_.Status -eq 'Up' -and $_.InterfaceDescription -notmatch $skip } | "
                 "ForEach-Object { Set-DnsClientServerAddress -InterfaceIndex $_.ifIndex -ResetServerAddresses -EA SilentlyContinue }",
             ],

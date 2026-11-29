@@ -33,8 +33,8 @@
 
 校外 WiFi / 手机热点没有校园网时：
 
-1. 在设置里打开「使用实验室服务」，并勾选「我需要同时使用校园 VPN 和 ChatGPT」。
-2. 先开 **Cisco Secure Client（AnyConnect）** 连学校 VPN，用来 `ssh lf2`。
+1. 在设置里打开「连接实验室服务器」，并勾选「校园 VPN 与代理」。
+2. 先开 **aTrust**（华东师大：`vpn.ecnu.edu.cn`）或 Cisco Secure Client 连学校 VPN，用来 `ssh lf2`。软件会自动识别 VPN 网卡并把 SSH 绑定到它。
 3. FastABC 用 **规则/代理模式（SOCKS）**，不要开全局 TAP，用来上 ChatGPT。
 4. 再点对应问题的「修复此问题」，或一键修复。SSH 绑定只在修复远程连接时写入，检查网络不会改配置。
 
@@ -52,6 +52,8 @@ codex login --device-auth
 按终端提示，在本机浏览器打开官方链接并输入一次性代码。设备代码登录需要在 ChatGPT 安全设置或工作区权限中启用。这是 [OpenAI 官方建议的远程服务器登录方式](https://developers.openai.com/codex/auth/#login-on-headless-devices)。浏览器里的账号验证仍需本人完成。
 
 如果采用普通浏览器登录，从本机另建 `ssh -L 1455:localhost:1455 你的SSH主机别名`，在该会话加载上面的环境文件，再运行 `codex login`。本机 1455 端口必须空闲。登录回调需要本地转发，现有 `ssh -R` 反向代理隧道不能代替它。
+
+自动绑定模式会按 SSH 主机当前路由选择本机出口地址；VPN 地址或网络路由变化后，后台隧道会重新选择出口并重连。代理和远端监听端口会从运行中的服务及实际监听状态发现；首选端口都被占用时，由服务器分配空闲端口。
 
 - 已运行的 Codex 不会自动继承修复后的环境变量。在旧 SSH/tmux 会话重新加载 `env.sh` 后，退出并重新启动 Codex。Cursor / VS Code 远程插件需重启远端扩展宿主。
 - 工具探测模型接口、API 和登录服务，只验证匿名 HTTPS 请求。401/405 可以说明服务可达；403 可能涉及浏览器验证或节点限制。检查通过不等于账号登录成功，也不保证推理或 WebSocket 正常。

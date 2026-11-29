@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parent
 DEFAULT_CONFIG = ROOT / 'codex-network.json'
 COMMON_PORTS = (7890, 7897, 7891, 10809, 10808, 1080, 20171, 8080, 8888)
 CREATE_FLAGS = subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0
+_SSH_ENDPOINTS = {}
 
 
 def run(args, *, timeout=20, input_text=None):
@@ -58,8 +59,8 @@ def load_config(path):
         parsed = urlsplit(url)
         if parsed.scheme != 'https' or not parsed.hostname or parsed.username or parsed.password:
             raise ValueError('probe_urls must be HTTPS URLs without credentials')
-    if not re.fullmatch(r'[A-Fa-f0-9:.]+', cfg['bind_address']):
-        raise ValueError('bind_address must be an IP address')
+    if cfg['bind_address'] != 'auto' and not re.fullmatch(r'[A-Fa-f0-9:.]+', cfg['bind_address']):
+        raise ValueError('bind_address must be auto or an IP address')
     for port in cfg.get('extra_proxy_ports', []):
         if type(port) is not int or not 0 < port < 65536:
             raise ValueError('extra_proxy_ports must contain valid TCP ports')
@@ -196,11 +197,12 @@ def ssh_args(cfg, *, tunnel=False):
     ssh = shutil.which('ssh.exe') or shutil.which('ssh')
     if not ssh:
         raise RuntimeError('OpenSSH client is required')
+    bind_address = effective_bind_address(cfg)
     args = [ssh, '-T', '-o', 'BatchMode=yes', '-o', 'ConnectTimeout=10',
             '-o', 'ConnectionAttempts=1', '-o', 'StrictHostKeyChecking=yes',
             '-o', 'ServerAliveInterval=10', '-o', 'ServerAliveCountMax=2',
             '-o', 'ControlMaster=no', '-o', 'ControlPath=none',
-            '-o', 'BindAddress=' + cfg['bind_address']]
+            '-o', 'BindAddress=' + bind_address]
     if cfg.get('direct_ssh', True):
         args += ['-o', 'ProxyCommand=none', '-o', 'ProxyJump=none']
     if cfg.get('ssh_user'):
@@ -210,6 +212,50 @@ def ssh_args(cfg, *, tunnel=False):
     else:
         args += ['-o', 'ClearAllForwardings=yes']
     return args
+
+
+def ssh_endpoint(cfg):
+    """Resolve an SSH alias to its configured host/port without connecting."""
+    alias = cfg['ssh_host']
+    if alias in _SSH_ENDPOINTS:
+        return _SSH_ENDPOINTS[alias]
+    ssh = shutil.which('ssh.exe') or shutil.which('ssh')
+    if not ssh:
+        return alias, 22
+    try:
+        result = run([ssh, '-G', alias], timeout=8)
+        fields = {}
+        for line in result.stdout.splitlines():
+            key, _, value = line.partition(' ')
+            if key in ('hostname', 'port') and value:
+                fields[key] = value.strip()
+        endpoint = (fields.get('hostname', alias), int(fields.get('port', '22')))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        endpoint = (alias, 22)
+    _SSH_ENDPOINTS[alias] = endpoint
+    return endpoint
+
+
+def effective_bind_address(cfg):
+    """Follow the current OS route for SSH when the user selected auto binding."""
+    configured = str(cfg.get('bind_address') or 'auto').strip()
+    if configured.lower() not in ('', '0.0.0.0', 'auto', '自适应'):
+        return configured
+    host, port = ssh_endpoint(cfg)
+    try:
+        addresses = socket.getaddrinfo(host, port, type=socket.SOCK_DGRAM)
+        for family, socktype, proto, _, sockaddr in addresses:
+            sock = socket.socket(family, socktype, proto)
+            try:
+                sock.connect(sockaddr)
+                address = sock.getsockname()[0]
+                if address and address not in ('0.0.0.0', '::'):
+                    return address
+            finally:
+                sock.close()
+    except OSError:
+        pass
+    return '0.0.0.0'
 
 
 def ssh_command(cfg, command, *, input_text=None, timeout=30):
@@ -356,20 +402,21 @@ def watch(cfg, store):
                     local = probe_local(cfg, selected) if selected else {}
                     changed = fingerprint is not None and current_fingerprint != fingerprint
                     fingerprint = current_fingerprint
-                    if not selected or changed or not all(p['usable'] for p in local.values()):
+                    if not selected or changed or not any(p['usable'] for p in local.values()):
                         selected, local = select_proxy(cfg, selected)
                     parsed = urlsplit(selected)
-                    wanted = (selected, cfg['remote_port'], cfg.get('bind_address'))
+                    cycle_cfg = {**cfg, 'bind_address': effective_bind_address(cfg)}
+                    wanted = (selected, cfg['remote_port'], cycle_cfg['bind_address'])
                     if tunnel is None or tunnel.poll() is not None or wanted != getattr(tunnel, 'network_target', None):
                         terminate_owned(tunnel)
                         tunnel = None
                         # Check SSH access first, then establish a dedicated forward.
-                        ssh_command(cfg, 'true')
+                        ssh_command(cycle_cfg, 'true')
                         target_host = '[::1]' if parsed.hostname == '::1' else '127.0.0.1'
                         forward = f'127.0.0.1:{cfg["remote_port"]}:{target_host}:{parsed.port}'
                         error_file = store.path / 'ssh-error.log'
                         with error_file.open('w', encoding='utf-8') as stream:
-                            tunnel = subprocess.Popen([*ssh_args(cfg, tunnel=True), '-R', forward, cfg['ssh_host']],
+                            tunnel = subprocess.Popen([*ssh_args(cycle_cfg, tunnel=True), '-R', forward, cfg['ssh_host']],
                                                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                                       stderr=stream, creationflags=CREATE_FLAGS)
                         tunnel.network_target = wanted
@@ -386,14 +433,17 @@ def watch(cfg, store):
                                 raise RuntimeError(
                                     err or 'Tunnel failed; check ssh-error.log (port conflict/SSH permission)')
                         store.log('Tunnel connected: ' + selected)
-                    remote = probe_remote(cfg, selected)
+                    remote = probe_remote(cycle_cfg, selected)
                     if not any(p['usable'] for p in remote.values()):
                         raise RuntimeError('Remote proxy check failed: ' + describe(remote))
                     if installed_scheme != parsed.scheme:
-                        install_remote(cfg, selected)
+                        install_remote(cycle_cfg, selected)
                         installed_scheme = parsed.scheme
-                    runtime = remote_runtime(cfg, selected)
-                    status = 'healthy' if all(p['usable'] for p in remote.values()) else 'degraded'
+                    runtime = remote_runtime(cycle_cfg, selected)
+                    usable_count = sum(1 for p in remote.values() if p['usable'])
+                    # A single endpoint timing out is common on flaky nodes; keep the
+                    # tunnel healthy unless most probes fail.
+                    status = 'healthy' if usable_count * 2 >= len(remote) else 'degraded'
                     store.write(status=status, watcher_pid=os.getpid(), token=token, tunnel_pid=tunnel.pid,
                                 proxy=selected, remote_proxy=f'{parsed.scheme}://127.0.0.1:{cfg["remote_port"]}',
                                 local_probes=local, remote_probes=remote, runtime=runtime,
@@ -596,10 +646,13 @@ def remove_startup(cfg):
         name = startup_name(cfg)
         script = f"""$ErrorActionPreference='Stop'
 $cnTask=Get-ScheduledTask -TaskName {powershell_quote(name)} -ErrorAction SilentlyContinue
+$cnRemoved='ABSENT'
 if ($cnTask -and $cnTask.Description.StartsWith('Managed by codex-network.py;')) {{
     Unregister-ScheduledTask -TaskName {powershell_quote(name)} -Confirm:$false
-    Write-Output 'REMOVED'
+    $cnRemoved='REMOVED'
 }}
+Write-Output $cnRemoved
+exit 0
 """
         result = run(['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script], timeout=25)
         if result.returncode:

@@ -36,7 +36,7 @@ def explicit_ssh(cfg: dict | None) -> bool:
 
 
 def ensure_migrated(cfg: dict | None) -> tuple[dict, bool]:
-    """Map legacy profile onto lab/daily flags. Cafe is never a sticky mode."""
+    """Map legacy profile onto lab/daily/wifi flags. Cafe is never a sticky mode."""
     cfg = dict(cfg or {})
     changed = False
     raw = str(cfg.get("profile") or "auto").strip().lower()
@@ -52,14 +52,37 @@ def ensure_migrated(cfg: dict | None) -> tuple[dict, bool]:
     if "antigravity_enabled" not in cfg:
         cfg["antigravity_enabled"] = True
         changed = True
+    if "wifi_only" not in cfg:
+        cfg["wifi_only"] = False
+        changed = True
+    if cfg.get("wifi_only"):
+        if cfg.get("lab_services_enabled"):
+            cfg["lab_services_enabled"] = False
+            changed = True
+        if cfg.get("need_campus_with_chatgpt"):
+            cfg["need_campus_with_chatgpt"] = False
+            changed = True
     if raw == "cafe":
         cfg["profile"] = "auto"
         changed = True
     return cfg, changed
 
 
+def wifi_only(cfg: dict | None = None) -> bool:
+    """Plain computer Wi-Fi only: no VPN, campus login or FastABC requirement."""
+    return bool((cfg or {}).get("wifi_only"))
+
+
+def scope_mode(cfg: dict | None = None) -> str:
+    if wifi_only(cfg):
+        return "wifi"
+    return "lab" if lab_services_enabled(cfg) else "daily"
+
+
 def lab_services_enabled(cfg: dict | None = None) -> bool:
     cfg = cfg or {}
+    if wifi_only(cfg):
+        return False
     if "lab_services_enabled" in cfg:
         return bool(cfg.get("lab_services_enabled"))
     raw = str(cfg.get("profile") or "auto").strip().lower()
@@ -96,6 +119,8 @@ def antigravity_enabled(cfg: dict | None = None) -> bool:
 
 def detect_profile(cfg: dict | None = None) -> str:
     cfg = cfg or {}
+    if wifi_only(cfg):
+        return "wifi"
     if not lab_services_enabled(cfg):
         return "classmate"
     if need_campus_with_chatgpt(cfg):
@@ -121,12 +146,16 @@ def profile_label(cfg: dict | None = None) -> str:
 
 
 def profile_hint_text(cfg: dict | None = None) -> str:
+    if wifi_only(cfg):
+        return "Wi-Fi 直连：只检查电脑 Wi-Fi 与外网网页，不接 VPN、校园网或加速器。"
     if lab_services_enabled(cfg):
         return "已启用实验室服务。首页按当前网络决定先修什么。"
     return "日常上网：检查网页登录、FastABC 和 ChatGPT。"
 
 
 def scope_label(cfg: dict | None = None) -> str:
+    if wifi_only(cfg):
+        return "Wi-Fi 直连"
     if lab_services_enabled(cfg):
         return "实验室服务已启用"
     return "日常上网"
@@ -143,6 +172,8 @@ def cafe_mode(cfg: dict | None = None) -> bool:
 
 
 def want_socks_split(cfg: dict | None = None) -> bool:
+    if wifi_only(cfg):
+        return False
     if need_campus_with_chatgpt(cfg):
         return True
     try:
@@ -155,7 +186,7 @@ def want_socks_split(cfg: dict | None = None) -> bool:
 
 
 def want_chatgpt_app(cfg: dict | None = None) -> bool:
-    if not chatgpt_desktop_enabled(cfg):
+    if wifi_only(cfg) or not chatgpt_desktop_enabled(cfg):
         return False
     try:
         from .captive import last
@@ -171,6 +202,8 @@ def expand_lab(cfg: dict | None = None) -> bool:
 
 
 def card_enabled(cfg: dict | None, key: str) -> bool:
+    if wifi_only(cfg):
+        return key in ("captive", "cafe")
     if key in CORE_CARDS or key in SITE_CARDS:
         return True
     return lab_needed(cfg)
@@ -178,13 +211,15 @@ def card_enabled(cfg: dict | None, key: str) -> bool:
 
 def effective_scope(cfg: dict | None = None) -> dict:
     cfg = cfg or {}
+    wifi = wifi_only(cfg)
     lab = lab_services_enabled(cfg)
     ssh_on = ssh_configured(cfg) or explicit_ssh(cfg)
     return {
+        "wifi_only": wifi,
         "lab_services": lab,
         "ssh_ready": ssh_on,
-        "chatgpt_desktop": chatgpt_desktop_enabled(cfg),
-        "antigravity": antigravity_enabled(cfg),
+        "chatgpt_desktop": not wifi and chatgpt_desktop_enabled(cfg),
+        "antigravity": not wifi and antigravity_enabled(cfg),
         "need_campus_with_chatgpt": need_campus_with_chatgpt(cfg),
         "cursor": lab and ssh_on and bool(cfg.get("cursor_ssh_enabled", True)),
         "codex": lab and ssh_on and bool(cfg.get("codex_enabled")),

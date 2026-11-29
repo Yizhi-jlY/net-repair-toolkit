@@ -12,6 +12,7 @@
   "abc_exe": "",
   "cursor_ssh_enabled": true,
   "profile": "auto",
+  "wifi_only": false,
   "lab_services_enabled": false,
   "need_campus_with_chatgpt": false,
   "chatgpt_desktop_enabled": true,

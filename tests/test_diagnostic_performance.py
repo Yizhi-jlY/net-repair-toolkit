@@ -102,6 +102,25 @@ class ExistingDiagnosticBehavior(DiagnosticFixtures):
         repair.assert_not_called()
 
 
+class WifiOnlyDiagnostics(DiagnosticFixtures):
+    def test_wifi_only_skips_vpn_proxy_and_lab_checks(self):
+        cfg = {
+            **CFG, 'wifi_only': True,
+            'lab_services_enabled': True, 'need_campus_with_chatgpt': True,
+        }
+        result = diagnose.snapshot(cfg, self.log.append)
+        self.assertFalse(result['lab'])
+        self.assertEqual(result['campus']['status'], 'na')
+        self.assertEqual(result['ssh']['status'], 'na')
+        self.assertEqual(result['ecnu_portal']['status'], 'na')
+        self.assertTrue(all(item['status'] == 'na' for item in result['sites'].values()))
+        visible = [item['key'] for item in result['problems'] if item['visible']]
+        self.assertEqual(visible, ['cafe'])
+        for name in ('portscan.discover', 'probe_sites', 'antigravity_diag.diagnose_antigravity',
+                     'check_ecnu_portal', 'codex_wrap.diagnose_ssh', 'cisco.cisco_status'):
+            self.calls[name].assert_not_called()
+
+
 class FocusedRecheckTests(DiagnosticFixtures):
     def previous(self):
         result = diagnose.snapshot(CFG, self.log.append)

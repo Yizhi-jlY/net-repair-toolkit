@@ -255,9 +255,10 @@ def _get_wifi_ssid(timeout: float = 1.0, *, force: bool = False) -> str:
 
 
 SKIP_VIRTUAL = (
-    "cisco anyconnect", "cisco secure client", "tap-windows", "wintun",
-    "wireguard", "loopback", "bluetooth", "vethernet", "pseudo",
-    "vmware", "hyper-v", "virtualbox", "tailscale", "zerotier"
+    "cisco anyconnect", "cisco secure client", "atrust", "sangfor",
+    "tap-windows", "wintun", "wireguard", "loopback", "bluetooth",
+    "vethernet", "pseudo", "vmware", "hyper-v", "virtualbox",
+    "tailscale", "zerotier",
 )
 
 def get_primary_link(force: bool = False) -> dict:
@@ -331,39 +332,68 @@ def get_primary_link(force: bool = False) -> dict:
     }
 
 
-def get_cisco_status(force: bool = False) -> dict:
-    """Fast replacement for cisco.cisco_status() (0.001s vs 3.97s)."""
-    adapters = get_all_adapters(force=force)
-    cisco_adapter = None
-    for a in adapters:
-        hay = f"{a['name']} {a['desc']}".lower()
-        if "cisco anyconnect" in hay or "cisco secure client" in hay:
-            cisco_adapter = a
-            break
+VPN_ADAPTER_MATCHERS = (
+    ("atrust", "aTrust", ("atrust", "sangfor")),
+    ("cisco", "Cisco Secure Client", ("cisco anyconnect", "cisco secure client")),
+)
 
-    if not cisco_adapter:
+
+def _vpn_adapter(adapters: list[dict]) -> tuple[str, str, dict] | None:
+    """Pick the active adapter when a client leaves both an Up tunnel and a disabled NIC."""
+    matches = []
+    for adapter in adapters:
+        hay = f"{adapter['name']} {adapter['desc']}".lower()
+        for provider, client, needles in VPN_ADAPTER_MATCHERS:
+            if any(needle in hay for needle in needles):
+                matches.append((provider, client, adapter))
+                break
+    if not matches:
+        return None
+    matches.sort(
+        key=lambda item: (
+            item[2]["oper_status"] == 1 and bool(item[2]["ips"]),
+            bool(item[2]["ips"]),
+            item[2]["oper_status"] == 1,
+        ),
+        reverse=True,
+    )
+    return matches[0]
+
+
+def get_cisco_status(force: bool = False) -> dict:
+    """Fast campus-VPN probe covering aTrust (Sangfor) and Cisco Secure Client."""
+    adapters = get_all_adapters(force=force)
+    match = _vpn_adapter(adapters)
+    if match is None:
         return {
             "present": False,
             "up": False,
             "ip": "",
             "name": "",
+            "provider": "",
+            "client": "校园 VPN",
             "status": "na",
-            "detail": "未安装或未连接 Cisco Secure Client",
+            "detail": "未检测到 aTrust / Cisco 校园 VPN",
         }
 
-    up = cisco_adapter["oper_status"] == 1 and bool(cisco_adapter["ips"])
-    ip = cisco_adapter["ips"][0] if cisco_adapter["ips"] else ""
+    provider, client, adapter = match
+    up = adapter["oper_status"] == 1 and bool(adapter["ips"])
+    ip = adapter["ips"][0] if adapter["ips"] else ""
     if up:
-        st, detail = "ok", f"AnyConnect 已连接 {ip}"
+        st, detail = "ok", f"{client} 已连接 {ip}"
+    elif adapter["ips"]:
+        st, detail = "na", f"{client} 有地址但网卡未启用"
     else:
-        st, detail = "na", "Cisco 已安装但未连接。宿舍热点请先开 Secure Client"
+        st, detail = "na", f"{client} 已安装但未连接"
 
     return {
         "present": True,
         "up": up,
         "ip": ip,
-        "name": cisco_adapter["name"],
-        "desc": cisco_adapter["desc"],
+        "name": adapter["name"],
+        "desc": adapter["desc"],
+        "provider": provider,
+        "client": client,
         "adapter_status": "Up" if up else "Disconnected",
         "status": st,
         "detail": detail,

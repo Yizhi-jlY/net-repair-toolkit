@@ -1,4 +1,4 @@
-"""Detect Cisco AnyConnect / Secure Client and pick an SSH source address."""
+"""Detect the campus VPN (Sangfor aTrust or Cisco) and pick an SSH source address."""
 from __future__ import annotations
 
 import datetime as dt
@@ -18,8 +18,9 @@ SSH_CONFIG_PATH = Path.home() / ".ssh" / "config"
 
 _PS = r"""
 $a = Get-NetAdapter | Where-Object {
-  $_.InterfaceDescription -match 'Cisco AnyConnect|Cisco Secure Client'
-} | Select-Object -First 1
+  $_.InterfaceDescription -match 'aTrust|Sangfor|Cisco AnyConnect|Cisco Secure Client' -or
+  $_.Name -match 'aTrust'
+} | Sort-Object @{ Expression = { $_.Status -eq 'Up' }; Descending = $true } | Select-Object -First 1
 if (-not $a) { Write-Output 'NONE'; exit 0 }
 $ip = (
   Get-NetIPAddress -InterfaceIndex $a.ifIndex -AddressFamily IPv4 -EA SilentlyContinue |
@@ -30,6 +31,10 @@ Write-Output ('STATUS={0}|NAME={1}|IP={2}|DESC={3}' -f $a.Status, $a.Name, $ip, 
 """
 
 
+ATRUST_UI_CANDIDATES = (
+    Path(r"C:\Program Files (x86)\Sangfor\aTrust\aTrustTray\aTrustTray.exe"),
+    Path(r"C:\Program Files\Sangfor\aTrust\aTrustTray\aTrustTray.exe"),
+)
 VPNCLI_CANDIDATES = (
     Path(r"C:\Program Files\Cisco\Cisco Secure Client\vpncli.exe"),
     Path(r"C:\Program Files (x86)\Cisco\Cisco Secure Client\vpncli.exe"),
@@ -61,28 +66,35 @@ def cisco_status() -> dict:
             "up": False,
             "ip": "",
             "name": "",
+            "provider": "",
+            "client": "校园 VPN",
             "status": "na",
-            "detail": "未安装或未连接 Cisco Secure Client",
+            "detail": "未检测到 aTrust / Cisco 校园 VPN",
         }
     fields = dict(part.split("=", 1) for part in text.split("|") if "=" in part)
     adapter_status = (fields.get("STATUS") or "").strip()
     ip = (fields.get("IP") or "").strip()
     name = (fields.get("NAME") or "").strip()
     desc = (fields.get("DESC") or "").strip()
+    hay = f"{name} {desc}".lower()
+    provider = "atrust" if "atrust" in hay or "sangfor" in hay else "cisco"
+    client = "aTrust" if provider == "atrust" else "Cisco Secure Client"
     up = adapter_status.lower() == "up" and bool(re.match(r"\d+\.\d+\.\d+\.\d+", ip))
     present = True
     if up:
-        st, detail = "ok", f"AnyConnect 已连接 {ip}"
+        st, detail = "ok", f"{client} 已连接 {ip}"
     elif adapter_status.lower() in ("disconnected", "not present", "disabled"):
-        st, detail = "na", "Cisco 已安装但未连接。宿舍热点请先开 Secure Client"
+        st, detail = "na", f"{client} 已安装但未连接"
     else:
-        st, detail = "na", f"Cisco 网卡状态 {adapter_status or '未知'}"
+        st, detail = "na", f"{client} 网卡状态 {adapter_status or '未知'}"
     return {
         "present": present,
         "up": up,
         "ip": ip,
         "name": name,
         "desc": desc,
+        "provider": provider,
+        "client": client,
         "adapter_status": adapter_status,
         "status": st,
         "detail": detail,
@@ -90,14 +102,25 @@ def cisco_status() -> dict:
 
 
 def disconnect_cisco(log=None) -> bool:
-    """Drop leftover AnyConnect so cafe Wi-Fi captive portals can load."""
+    """Drop a leftover campus VPN so cafe Wi-Fi captive portals can load.
+
+    aTrust exposes no supported CLI logout, so it must be disconnected in its
+    tray; pretending otherwise would send the portal flow down a dead end.
+    """
     info = cisco_status()
     if not info.get("up"):
         return True
+    client = info.get("client") or "校园 VPN"
+    if info.get("provider") == "atrust":
+        if log:
+            log(f"{client} 仍连着。请先在任务栏托盘打开 aTrust 并点「断开」，"
+                "再回来点修复，否则访客 Wi-Fi 登录页可能被 VPN 接管。")
+        return False
     exe = next((p for p in VPNCLI_CANDIDATES if p.is_file()), None)
     if exe is None:
         if log:
-            log("校园 VPN 仍连着，但没找到 vpncli。请在 Cisco Secure Client 里手动断开，否则打不开咖啡厅登录页")
+            log(f"校园 VPN 仍连着，但没找到 vpncli。请在 {client} 里手动断开，"
+                "否则打不开咖啡厅登录页")
         return False
     result = run([str(exe), "disconnect"], timeout=25)
     import time
@@ -107,37 +130,54 @@ def disconnect_cisco(log=None) -> bool:
     ok = not now.get("up")
     if log:
         if ok:
-            log("已断开校园 VPN。登录页完成后若要连实验室，再手动打开 Secure Client")
+            log("已断开校园 VPN。登录页完成后若要连实验室，再手动打开 VPN 客户端")
         else:
             detail = ((result.stdout or "") + " " + (result.stderr or "")).strip().replace("\n", " ")[:160]
-            log("未能自动断开校园 VPN，请在 Cisco Secure Client 点 Disconnect。" + (f" {detail}" if detail else ""))
+            log(f"未能自动断开校园 VPN，请在 {client} 点断开。" + (f" {detail}" if detail else ""))
     return ok
 
 
+def _ui_exe(info: dict) -> tuple[Path | None, str]:
+    """Prefer the client we actually detected; fall back to whichever is installed."""
+    atrust = next((p for p in ATRUST_UI_CANDIDATES if p.is_file()), None)
+    cisco = next((p for p in VPNUI_CANDIDATES if p.is_file()), None)
+    provider = info.get("provider")
+    if provider == "cisco" and cisco:
+        return cisco, "Cisco Secure Client"
+    if provider == "atrust" and atrust:
+        return atrust, "aTrust"
+    if atrust:
+        return atrust, "aTrust"
+    if cisco:
+        return cisco, "Cisco Secure Client"
+    return None, ""
+
+
 def launch_cisco(log=None) -> bool:
-    """Open Cisco Secure Client so the user can log in. Cannot submit credentials."""
+    """Open the campus VPN client so the user can log in. Cannot submit credentials."""
     info = cisco_status()
+    client = info.get("client") or "校园 VPN"
     if info.get("up"):
         if log:
-            log("校园 VPN 已经连上，不必再开客户端")
+            log(f"{client} 已经连上，不必再开客户端")
         return True
-    exe = next((p for p in VPNUI_CANDIDATES if p.is_file()), None)
+    exe, name = _ui_exe(info)
     if exe is None:
         if log:
-            log("请手动打开 Cisco Secure Client 并登录。软件不能代填账号密码。")
+            log("没有找到 aTrust 或 Cisco 客户端。请手动打开校园 VPN 并登录；软件不能代填账号密码。")
         return False
     try:
         os.startfile(str(exe))
     except OSError:
         subprocess.Popen([str(exe)], cwd=str(exe.parent))
     if log:
-        log("已打开 Cisco Secure Client。请在窗口里登录校园 VPN。"
-            "FastABC 保持代理/规则模式，ChatGPT 继续走 ABC，校园网走 VPN。")
+        log(f"已打开 {name}。请在窗口里登录校园 VPN（华东师大是 vpn.ecnu.edu.cn）。"
+            "FastABC 保持代理/规则模式：校园网走 VPN，ChatGPT 走 ABC。")
     return True
 
 
 def ssh_bind_ip(cfg: dict | None = None) -> str:
-    """Prefer the Cisco tunnel address in the dorm; otherwise leave source unbound."""
+    """Prefer the aTrust/Cisco tunnel address; otherwise leave the source unbound."""
     configured = str((cfg or {}).get("bind_address") or "").strip()
     adaptive = configured.lower() in ("", "0.0.0.0", "auto", "自适应")
     if not adaptive:
@@ -178,7 +218,7 @@ def sync_lab_bind(cfg: dict | None = None, log=None) -> dict:
     stamp = dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     text = (
         f"# auto-generated {stamp} by 网络检修工具 BindAddress {bind}\n"
-        "# AnyConnect 在线时必须绑 Cisco 地址；不要绑手机热点/Wi-Fi。\n"
+        "# 校园 VPN（aTrust/Cisco）在线时必须绑 VPN 地址；不要绑手机热点/Wi-Fi。\n"
         f"Match host {LAB_MATCH_HOSTS}\n"
         f"    BindAddress {bind}\n"
         "    ProxyCommand none\n"
@@ -227,7 +267,7 @@ def neutralize_lab_bind_include(log=None) -> bool:
 
 
 def write_cursor_ssh_config(cfg: dict | None = None, log=None) -> Path:
-    """Cursor Remote-SSH config without lab_bind Match, with a Cisco BindAddress."""
+    """Cursor Remote-SSH config without lab_bind Match, with the VPN BindAddress."""
     bind = ssh_bind_ip(cfg)
     if is_hotspot_ip(bind):
         bind = "0.0.0.0"

@@ -27,6 +27,7 @@ DEFAULT_CONFIG = {
     "abc_exe": "",
     "cursor_ssh_enabled": True,
     "profile": "auto",
+    "wifi_only": False,
     "antigravity_enabled": True,
 }
 

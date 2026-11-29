@@ -60,8 +60,19 @@ for p in list(range(17990, 18021)) + list(range(18790, 18811)):
         pass
     finally:
         s.close()
+# If the preferred ranges are occupied, let the remote OS pick an ephemeral
+# loopback port instead of guessing a hard-coded fallback.
+s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+try:
+    s.bind(('127.0.0.1', 0))
+    ephemeral = s.getsockname()[1]
+    if ephemeral not in listen and ephemeral not in free:
+        free.append(ephemeral)
+finally:
+    s.close()
 print('NRT_PORT ' + json.dumps(
-    {'hook': hook, 'listen_dedicated': dedicated, 'free': free[:12], 'listen_all': listen[:40]},
+    {'hook': hook, 'listen_dedicated': dedicated,
+     'free': free[:11] + ([free[-1]] if free else []), 'listen_all': listen[:40]},
     separators=(',', ':')))
 """
 
@@ -82,6 +93,9 @@ for p in $(seq 17990 18020); do
   free=$p
   break
 done
+if [ -z "$free" ] && command -v python3 >/dev/null 2>&1; then
+  free=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()' 2>/dev/null)
+fi
 echo "NRT_PORT {\"hook\":[${hook:-}],\"listen_dedicated\":[],\"free\":[${free:-}]}"
 """
 
@@ -186,7 +200,7 @@ def discover_remote_port(cfg: dict, log) -> tuple[int, str]:
         if alt:
             port, why = alt, f"自动选择空闲端口 {alt}"
         else:
-            port, why = 17990, "未探测到现有端口，使用 17990"
+            raise RuntimeError("服务器上没有找到可用的 Codex 隧道端口；请确认远端 SSH 与端口探测正常后重试")
 
     stored = load_config()
     stored["codex_discovered_port"] = port
@@ -209,12 +223,18 @@ def write_runtime_config(cfg: dict, remote_port: int | None = None) -> Path:
         )
     target = ssh_target(cfg)
     login_user = target.rsplit("@", 1)[0] if "@" in target else ""
+    configured_bind = str(cfg.get("bind_address") or "auto").strip()
+    bind = (
+        "auto"
+        if configured_bind.lower() in ("", "0.0.0.0", "auto", "自适应")
+        else ssh_bind_ip(cfg)
+    )
     data = {
         "ssh_host": ssh_alias(cfg) or str(cfg.get("ssh_host") or "").strip(),
         "ssh_user": login_user,
         "remote_port": int(remote_port),
         "proxy_url": "auto",
-        "bind_address": ssh_bind_ip(cfg),
+        "bind_address": bind,
         "direct_ssh": bool(cfg.get("direct_ssh", True)),
         "primary_probe": "chatgpt",
         "probe_urls": {

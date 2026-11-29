@@ -153,6 +153,7 @@ enable_windows_dpi_awareness()
 # Keep engine initialization after the DPI setup above.
 from engine.common import guess_ssh_host, load_config, save_config, ssh_configured, ssh_target  # noqa: E402
 from engine import diagnose as engine  # noqa: E402
+from engine import cisco as vpnmod  # noqa: E402
 from engine import problems as problemmod  # noqa: E402
 from engine import roles  # noqa: E402
 from engine import antigravity_diag  # noqa: E402
@@ -997,7 +998,6 @@ class App(tk.Tk):
         self.geometry(f"{width}x{height}+{left + max(0, (screen_w - width) // 2)}"
                       f"+{top + max(0, (screen_h - height) // 3)}")
         self.minsize(min(S(880), int(screen_w * 0.78)), min(S(600), int(screen_h * 0.72)))
-        print("GEOMDBG", area, screen_w, screen_h, width, height, self.winfo_geometry(), flush=True)
         cfg, changed = roles.ensure_migrated(load_config())
         if changed:
             save_config(cfg)
@@ -1036,7 +1036,6 @@ class App(tk.Tk):
         self._build()
         self.after(200, lambda: self._run("light", screen=False, silent=True))
         self.after(120, self._poll)
-        self.bind("<F12>", lambda e: print("VIEWDBG", self.view, "footer", bool(self.footer.winfo_manager()), "geom", self.winfo_geometry(), "ptr", self.winfo_pointerxy(), "views", {k: (v.winfo_ismapped(), v.winfo_width(), v.winfo_height()) for k, v in self._views.items()}, flush=True))
         self.bind("<Prior>", lambda e: self._page(-1))
         self.bind("<Next>", lambda e: self._page(1))
 
@@ -1080,9 +1079,9 @@ class App(tk.Tk):
         self.btn_settings.pack(side="right")
         scope = tk.Frame(right, bg=BG, highlightbackground=LINE, highlightthickness=1)
         scope.pack(side="right", padx=(0, S(10)))
-        for key, text in (("daily", "日常"), ("lab", "实验室")):
+        for key, text in (("daily", "日常"), ("wifi", "Wi-Fi 直连"), ("lab", "实验室")):
             btn = FlatButton(scope, text, variant="ghost", font=F(12), padx=S(11), pady=S(4),
-                             surface=BG, command=lambda k=key: self._set_scope(k == "lab"))
+                             surface=BG, command=lambda k=key: self._set_scope(k))
             btn.pack(side="left", padx=S(2), pady=S(2))
             self._scope_buttons[key] = btn
         self._sync_scope_buttons()
@@ -1168,6 +1167,7 @@ class App(tk.Tk):
         for key, label in problemmod.PROBLEMS:
             self.tiles[key] = ModuleTile(self.tile_board, self, key, label)
         self._tile_cols = 0
+        self._tile_keys: tuple[str, ...] = ()
         self.tile_board.bind("<Configure>", self._reflow_tiles, add="+")
         self.evidence_bar = tk.Frame(self.sec_overview, bg=BLUE_SOFT,
                                      highlightbackground=BLUE_BORDER, highlightthickness=1)
@@ -1358,28 +1358,34 @@ class App(tk.Tk):
 
     def _sync_scope_buttons(self) -> None:
         cfg = getattr(self, "cfg", None) or load_config()
-        lab = bool(roles.lab_services_enabled(cfg))
+        mode = roles.scope_mode(cfg)
         if not self._scope_buttons:
             return
-        self._scope_buttons["daily"].set_tone(not lab)
-        self._scope_buttons["lab"].set_tone(lab)
-        self.header_sub.config(
-            text="网络登录、代理、SSH、Y 盘，共 8 个检查模块" if lab
-            else "网络登录与代理检查，共 5 个检查模块"
-        )
+        for key in ("daily", "wifi", "lab"):
+            self._scope_buttons[key].set_tone(key == mode)
+        hints = {
+            "wifi": "只用电脑 Wi-Fi 上网，共 1 个检查模块",
+            "lab": "网络登录、代理、SSH、Y 盘，共 8 个检查模块",
+            "daily": "网络登录与代理检查，共 5 个检查模块",
+        }
+        self.header_sub.config(text=hints.get(mode, hints["daily"]))
 
-    def _set_scope(self, lab: bool) -> None:
+    def _set_scope(self, mode: str) -> None:
         if self.busy:
             self._toast("先等当前检查结束")
             return
         cfg = load_config()
-        if bool(roles.lab_services_enabled(cfg)) == lab:
+        if roles.scope_mode(cfg) == mode:
             return
-        cfg["lab_services_enabled"] = lab
+        cfg["wifi_only"] = mode == "wifi"
+        cfg["lab_services_enabled"] = mode == "lab"
+        if mode != "lab":
+            cfg["need_campus_with_chatgpt"] = False
         save_config(cfg)
         self.cfg = cfg
         self._sync_scope_buttons()
-        self.log(f"已切换到{'实验室' if lab else '日常'}模式")
+        names = {"wifi": "Wi-Fi 直连", "lab": "实验室", "daily": "日常"}
+        self.log(f"已切换到{names.get(mode, mode)}模式")
         self.expanded.clear()
         self._run("light", screen=False, silent=True)
 
@@ -1763,8 +1769,12 @@ class App(tk.Tk):
             else:
                 title = "挡登录页的配置已清理"
                 line = "请自己打开浏览器完成验证；完成后点下面的按钮再查一次。"
-            self._show_task_result("warn", title, line,
-                                   "登录完成前，FastABC 和服务器连接会先跳过。")
+            self._show_task_result(
+                "warn", title, line,
+                "Wi-Fi 直连模式下不会连接 VPN 或 FastABC。"
+                if roles.wifi_only(load_config())
+                else "登录完成前，FastABC 和服务器连接会先跳过。",
+            )
             self.task_tertiary.configure(text="登录好了，再查一次",
                                          command=lambda: self._run("light", screen=True))
             self.task_tertiary.pack(side="left")
@@ -1814,7 +1824,9 @@ class App(tk.Tk):
             line = "当前检查到的项目都正常。"
         else:
             title = "检查完成，一切正常"
-            line = "网络、FastABC 和需要用的项目都正常。"
+            line = ("电脑 Wi-Fi 上网正常，不需要 VPN 或校园网。"
+                    if roles.wifi_only(load_config())
+                    else "网络、FastABC 和需要用的项目都正常。")
         self._show_task_result("ok", title, line,
                                "改过的设置会留在「检查记录」里。")
         self.task_tertiary.configure(text="再查一次", command=self._start_full_check)
@@ -1856,25 +1868,42 @@ class App(tk.Tk):
             "evidence": [],
         }
 
-    def _reflow_tiles(self, _evt=None) -> None:
+    def _tile_visible_keys(self) -> tuple[str, ...]:
+        if not self.snap:
+            return tuple(key for key, _ in problemmod.PROBLEMS)
+        visible = {p.get("key") for p in (self.snap.get("problems") or []) if p.get("visible", True)}
+        return tuple(key for key, _ in problemmod.PROBLEMS if key in visible)
+
+    def _reflow_tiles(self, _evt=None, *, force: bool = False) -> None:
         w = self.tile_board.winfo_width()
         if w <= 1:
             return
-        cols = 4 if w >= S(760) else 2
-        if cols == self._tile_cols:
+        keys = self._tile_visible_keys()
+        if not keys:
+            for tile in self.tiles.values():
+                tile.grid_forget()
+            self._tile_cols = 0
+            self._tile_keys = ()
+            return
+        base_cols = 4 if w >= S(760) else 2
+        cols = max(1, min(base_cols, len(keys)))
+        if not force and cols == self._tile_cols and keys == self._tile_keys:
             return
         self._tile_cols = cols
-        for i, (key, _label) in enumerate(problemmod.PROBLEMS):
+        self._tile_keys = keys
+        for key, tile in self.tiles.items():
+            if key not in keys:
+                tile.grid_forget()
+        for i, key in enumerate(keys):
             tile = self.tiles.get(key)
             if tile is None:
                 continue
             tile.grid(row=i // cols, column=i % cols, sticky="nsew",
                       padx=(0 if i % cols == 0 else S(8), 0),
                       pady=(0 if i < cols else S(8), 0))
-        for c in range(cols):
-            self.tile_board.columnconfigure(c, weight=1, uniform="tile")
-        for c in range(cols, 4):
-            self.tile_board.columnconfigure(c, weight=0)
+        for c in range(4):
+            self.tile_board.columnconfigure(c, weight=1 if c < cols else 0,
+                                            uniform="tile" if c < cols else "")
 
     def _scroll_to(self, widget: tk.Widget, pad: int = 12) -> None:
         try:
@@ -1951,9 +1980,10 @@ class App(tk.Tk):
 
         self._render_net(snap)
 
-        # 模块总览：8 格常驻原位刷新
+        # 模块总览：只显示当前模式相关的格子
         for key, tile in self.tiles.items():
             tile.update_item(by_key.get(key) or self._fallback_item(key), busy=self.busy)
+        self._reflow_tiles(force=True)
 
         # 待处理卡片：默认展开，用户手动收起的除外
         for child in list(self.issue_box.winfo_children()):
@@ -1984,7 +2014,7 @@ class App(tk.Tk):
 
         visible = {
             self.net_box: True,
-            self.sec_overview: True,
+            self.sec_overview: bool(self._tile_visible_keys()),
             self.sec_action: bool(primary),
             self.sec_blocked: bool(blocked),
         }
@@ -2700,7 +2730,15 @@ class App(tk.Tk):
                 block.bind("<Configure>",
                            lambda e, l=lbl: l.configure(wraplength=max(S(220), e.width)), add="+")
 
-        basic = section("检查模块", "不勾选的模块不会检查，也不会出现在首页。访客 Wi-Fi 登录与校园网登录与直连始终检查。")
+        mode_box = section(
+            "上网方式",
+            "顶部「日常 / Wi-Fi 直连 / 实验室」也能切换。Wi-Fi 直连只检查电脑 Wi-Fi 与外网网页，"
+            "不连接 VPN、校园网，也不会启动 FastABC。",
+        )
+        v_wifi = tk.BooleanVar(value=roles.wifi_only(cfg))
+        CheckRow(mode_box, "只用电脑 Wi-Fi（不需要 VPN / 校园网）", v_wifi, bg=CARD).pack(fill="x")
+
+        basic = section("检查模块", "不勾选的模块不会检查，也不会出现在首页。Wi-Fi 直连模式下，ChatGPT、Antigravity 与实验室项都会跳过。")
         v_gpt = tk.BooleanVar(value=roles.chatgpt_desktop_enabled(cfg))
         CheckRow(basic, "ChatGPT 代理", v_gpt, bg=CARD).pack(fill="x", pady=(0, S(10)))
         v_ag = tk.BooleanVar(value=antigravity_diag.antigravity_enabled(cfg))
@@ -2721,6 +2759,18 @@ class App(tk.Tk):
         lab_warn = tk.Label(lab, text="", bg=CARD, fg=YELLOW, font=F(11),
                             justify="left", anchor="w")
         lab_detail = tk.Frame(lab, bg=CARD)
+        vpn = vpnmod.cisco_status()
+        if vpn.get("up"):
+            vpn_text = f"已检测到 {vpn.get('client') or '校园 VPN'}：{vpn.get('ip') or ''}".rstrip()
+            vpn_fg = GREEN
+        elif vpn.get("present"):
+            vpn_text = f"已安装 {vpn.get('client') or '校园 VPN'}，但当前未连接；修复时会帮你打开客户端。"
+            vpn_fg = MUTED
+        else:
+            vpn_text = "没检测到 aTrust / Cisco 客户端；连实验室前请先安装并登录校园 VPN。"
+            vpn_fg = YELLOW
+        tk.Label(lab_detail, text=vpn_text, bg=CARD, fg=vpn_fg, font=F(11),
+                 justify="left", anchor="w").pack(fill="x", pady=(0, S(8)))
         CheckRow(lab_detail, "校园 VPN 与代理", v_split, bg=CARD).pack(fill="x", pady=(0, S(12)))
         host_hint = "SSH 别名、主机名或 IP（与 ~/.ssh/config 一致）"
         if guessed and not str(cfg.get("ssh_host") or "").strip():
@@ -2745,6 +2795,16 @@ class App(tk.Tk):
                 lab_detail.pack_forget()
                 lab_warn.pack_forget()
 
+        def wifi_checked(*_args) -> None:
+            if v_wifi.get() and v_lab.get():
+                v_lab.set(False)
+
+        def lab_checked(*_args) -> None:
+            if v_lab.get() and v_wifi.get():
+                v_wifi.set(False)
+
+        v_wifi.trace_add("write", wifi_checked)
+        v_lab.trace_add("write", lab_checked)
         v_lab.trace_add("write", sync_lab)
         for key in ("ssh_host", "ssh_user"):
             if key in vars_:
@@ -2759,7 +2819,7 @@ class App(tk.Tk):
         adv_body = tk.Frame(adv_card, bg=CARD)
         adv_body.pack(fill="x", padx=S(18), pady=(S(10), S(14)))
         row(adv_body, "Codex 远端端口", "codex_remote_port", "留空 = 自适应查找。")
-        row(adv_body, "本机绑定地址", "bind_address", "留空 = 自适应。宿舍 AnyConnect 会绑 Cisco 网卡。")
+        row(adv_body, "本机绑定地址", "bind_address", "留空 = 自适应。aTrust 在线时会自动绑 VPN 网卡地址。")
         row(adv_body, "Y 盘盘符", "ydrive_letter")
         row(adv_body, "Y 盘远端路径", "ydrive_remote_path", "例如 /mnt/local/home/你的用户名")
 
@@ -2794,8 +2854,9 @@ class App(tk.Tk):
                         new[k] = port
                 else:
                     new[k] = val
-            new["lab_services_enabled"] = bool(v_lab.get())
-            new["need_campus_with_chatgpt"] = bool(v_split.get()) and bool(v_lab.get())
+            new["wifi_only"] = bool(v_wifi.get())
+            new["lab_services_enabled"] = bool(v_lab.get()) and not bool(v_wifi.get())
+            new["need_campus_with_chatgpt"] = bool(v_split.get()) and bool(v_lab.get()) and not bool(v_wifi.get())
             new["chatgpt_desktop_enabled"] = bool(v_gpt.get())
             new["antigravity_enabled"] = bool(v_ag.get())
             new["codex_enabled"] = bool(v_codex.get()) and bool(v_lab.get())
@@ -2806,11 +2867,13 @@ class App(tk.Tk):
             self.cfg = new
             self._sync_scope_buttons()
             win.destroy()
-            if v_lab.get() and not ssh_configured(new):
+            if v_wifi.get():
+                self.log("设置已保存：Wi-Fi 直连模式，不连接 VPN / 校园网，也不检查 FastABC。")
+            elif v_lab.get() and not ssh_configured(new):
                 self.log("设置已保存。实验室服务已打开，但 SSH 未填写完整；相关项会提示先补全。")
             else:
                 self.log("设置已保存，正在重新检查。")
-            self.after(80, lambda: self._run("light", screen=True))
+            self.after(80, self._start_full_check)
 
         self._bind_wheel_tree(inner, canvas)
 

@@ -435,7 +435,7 @@ def chatgpt_client_status(http: int | None, tap: bool, campus_up: bool) -> dict:
     if tap and campus_up:
         return {
             "status": "warn",
-            "detail": "AnyConnect 与 TAP 并存时 ChatGPT 不能靠 TAP，需要 HTTP/SOCKS 代理",
+            "detail": "校园 VPN 与 TAP 并存时 ChatGPT 不能靠 TAP，需要 HTTP/SOCKS 代理",
             "running": running,
         }
     return {"status": "off", "detail": "没有 FastABC 出口，ChatGPT 软件无法出国", "running": running}
@@ -616,15 +616,16 @@ def repair_abc(cfg: dict, log) -> dict:
         log("未找到 FastABC，已跳过（同学电脑没装 ABC 时属正常）")
         result["abc"] = "na"
         return result
-    if not abc_running():
+    started = not abc_running()
+    if started:
         relaunch_abc(exe, log)
-        log("等待 ABC 连接（自适应扫描 SOCKS/TAP）…")
-        for _ in range(40):
-            time.sleep(2)
-            portscan.invalidate()
-            if find_socks_port() or tap_up() or abc_running():
-                if find_socks_port() or tap_up():
-                    break
+    wait_rounds = 30 if started else 15
+    log(f"等待 ABC {'启动并连接' if started else '连上节点'}（自适应扫描 SOCKS/TAP，最多 {wait_rounds * 2} 秒）…")
+    for _ in range(wait_rounds):
+        time.sleep(2)
+        portscan.invalidate()
+        if find_socks_port() or tap_up():
+            break
     result["tap"] = tap_up()
     found = portscan.discover(force=True)
     log("自适应端口: " + portscan.summarize(found))
@@ -640,7 +641,7 @@ def repair_abc(cfg: dict, log) -> dict:
         log("咖啡厅/宿舍请把 FastABC 改成规则/代理模式（保留 SOCKS），不要全局 TAP。"
             "否则稍后开校园 VPN 会和 TAP 抢默认路由。")
         if socks:
-            log(f"改走 ABC SOCKS {socks} 作为 ChatGPT 出口，校园网留给 AnyConnect")
+            log(f"改走 ABC SOCKS {socks} 作为 ChatGPT 出口，校园网留给 aTrust")
         else:
             result["abc"] = "warn"
             result["proxy"] = "conflict"
@@ -670,7 +671,8 @@ def repair_abc(cfg: dict, log) -> dict:
         return result
     if abc_running():
         result["abc"] = "warn"
-        log("ABC 在运行，但 45 秒内未出现 TAP/SOCKS。请在 ABC 窗口点「再试一次」或换节点")
+        log(f"ABC 在运行，但 {wait_rounds * 2} 秒内未出现 TAP/SOCKS。"
+            "请在 ABC 窗口点「再试一次」或换节点，然后重新检查")
     else:
         log("ABC 未能启动")
     return result

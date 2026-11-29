@@ -27,7 +27,7 @@ PLANS = {
         "effects": [
             "临时关闭系统代理 / WinHTTP",
             "退出 FastABC",
-            "若校园 VPN 已连接，可能被断开",
+            "若 aTrust 还连着，需要你在客户端里手动断开（软件不代填 VPN 账号）",
             "可能弹出管理员权限窗口",
             "按当前 Wi-Fi 自动找到登录页并打开（各家地址不同，不写死）",
             "找不到时你可粘贴浏览器里看到的网址作线索；软件会去掉多余参数，并自行判断真正的登录页",
@@ -70,7 +70,8 @@ PLANS = {
         "confirm": True,
         "requires_admin": True,
         "effects": [
-            "打开 Cisco Secure Client（账号密码需你自己登录）",
+            "检查 aTrust 是否已登录（账号密码需你自己登录）",
+            "检查 aTrust 网卡是否拿到校园地址",
             "把 FastABC 保持在代理模式，避免和校园 VPN 抢路由",
             "可能调整本机代理",
         ],
@@ -183,6 +184,7 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
     )
     awaiting = bool(info.get("awaiting_user_login") or summary.get("awaiting_user_login"))
     ssh_on = ssh_configured(cfg) or roles.explicit_ssh(cfg)
+    wifi = bool(scope.get("wifi_only"))
     lab = bool(snap.get("lab")) and scope["lab_services"] and not portal_block
 
     evidence_net = list(summary.get("evidence") or [])
@@ -249,11 +251,21 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
         )
         if cafe["user_status"] == "ok":
             cafe["actionable"] = False
+    if wifi and kind == "online":
+        cafe["reason_short"] = f"{summary.get('ssid') or '电脑 Wi-Fi'} 已连接，能打开外网网页。"
+        cafe["next_action"] = "无需操作"
 
     ecnu_snap = snap.get("ecnu_portal") or {}
     ecnu_st = ecnu_snap.get("status") or "na"
     ecnu_evidence = list(ecnu_snap.get("evidence") or [])
-    if ecnu_st in BROKEN:
+    if wifi:
+        ecnu_portal = _item(
+            "ecnu_portal", status="na", user_status="unused",
+            applicability="off",
+            reason_short="Wi-Fi 直连模式不检查校园网登录。",
+            visible=False, actionable=False,
+        )
+    elif ecnu_st in BROKEN:
         ecnu_portal = _item(
             "ecnu_portal",
             status=ecnu_st,
@@ -286,7 +298,17 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
             actionable=False,
         )
 
-    if portal_block:
+    if wifi:
+        abc_gpt = _item(
+            "abc_gpt",
+            status="na",
+            user_status="unused",
+            applicability="off",
+            reason_short="Wi-Fi 直连模式不检查 FastABC 与 ChatGPT。",
+            visible=False,
+            actionable=False,
+        )
+    elif portal_block:
         abc_gpt = _item(
             "abc_gpt",
             status="na",
@@ -309,8 +331,7 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
         )
     else:
         merged = _worst(
-            snap.get("abc"), snap.get("proxy"),
-            sites.get("chatgpt"), sites.get("baidu"), sites.get("scholar"),
+            snap.get("abc"), snap.get("proxy"), sites.get("chatgpt"),
         )
         st = merged.get("status") or "na"
         evidence = []
@@ -320,7 +341,7 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
                 evidence.append(f"{title}：{item.get('detail')}")
         for key, title in (("chatgpt", "ChatGPT"), ("baidu", "百度"), ("scholar", "谷歌学术")):
             item = sites.get(key) or {}
-            if item.get("detail"):
+            if item.get("detail") and (st != "ok" or (item.get("status") or "") != "err"):
                 evidence.append(f"{title}：{item.get('detail')}")
         if st in ("ok",):
             abc_gpt = _item(
@@ -351,13 +372,13 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
     ag_st = ag_snap.get("status") or "na"
     ag_installed = bool(ag_snap.get("installed"))
 
-    if not ag_installed or ag_st == "na":
+    if wifi:
         antigravity = _item(
             "antigravity",
             status="na",
             user_status="unused",
             applicability="off",
-            reason_short="本机未安装 Antigravity，已跳过。",
+            reason_short="Wi-Fi 直连模式不检查 Antigravity。",
             visible=False,
             actionable=False,
         )
@@ -379,6 +400,26 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
             user_status="unchecked",
             applicability="pending",
             reason_short="检查 Antigravity 与 Google AI 端点是否可连。",
+            next_action="点击「重新检查」。",
+            actionable=False,
+        )
+    elif not ag_installed:
+        antigravity = _item(
+            "antigravity",
+            status="na",
+            user_status="unused",
+            applicability="off",
+            reason_short="本机未安装 Antigravity，已跳过。",
+            visible=False,
+            actionable=False,
+        )
+    elif ag_st == "na":
+        antigravity = _item(
+            "antigravity",
+            status="na",
+            user_status="unchecked",
+            applicability="pending",
+            reason_short="本次没有检查 Antigravity。",
             next_action="点击「重新检查」。",
             actionable=False,
         )
@@ -426,11 +467,12 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
     campus = snap.get("campus") or {}
     abc = snap.get("abc") or {}
     split_needed = scope["need_campus_with_chatgpt"]
-    if not scope["lab_services"] or not split_needed:
+    if wifi or not scope["lab_services"] or not split_needed:
         dorm = _item(
             "dorm_vpn", status="na", user_status="unused",
             applicability="off",
-            reason_short="未在设置中勾选，已跳过；可在设置中开启。",
+            reason_short=("Wi-Fi 直连模式不检查校园 VPN。" if wifi
+                          else "未在设置中勾选，已跳过；可在设置中开启。"),
             visible=False, actionable=False,
         )
     elif portal_block:
@@ -454,14 +496,36 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
             evidence=[x for x in (campus.get("detail"), abc.get("detail")) if x],
             next_action="无需操作", actionable=False,
         )
-    else:
+    elif campus.get("status") == "ok":
+        abc_detail = abc.get("detail") or "未发现可用的 FastABC 代理"
+        abc_st = abc.get("status") or "na"
+        if abc_st == "na":
+            reason_short = f"校园 VPN 已连接（{campus.get('detail') or 'aTrust 正常'}）；但本机未安装 FastABC，ChatGPT 无法出国。"
+            next_action = "安装并启动 FastABC，保持在代理/规则模式，然后重新检查；校园 VPN 无需重登。"
+        elif abc_st == "off":
+            reason_short = f"校园 VPN 已连接（{campus.get('detail') or 'aTrust 正常'}）；但 FastABC 未运行，ChatGPT 无法出国。"
+            next_action = "启动 FastABC 并保持在代理/规则模式，等出现 SOCKS 后重新检查；校园 VPN 无需重登。"
+        else:
+            if "规则" in abc_detail or "全局 TAP" in abc_detail:
+                next_action = "在 FastABC 设置里切换到规则/代理模式（关闭全局 TAP），再重新检查；校园 VPN 无需重登。"
+            else:
+                next_action = "在 FastABC 里点「再试一次」或换节点，等出现 SOCKS 后重新检查；校园 VPN 无需重登。"
+            reason_short = f"校园 VPN 已连接（{campus.get('detail') or 'aTrust 正常'}）；只是 ChatGPT 代理未就绪：{abc_detail}"
         dorm = _item(
-            "dorm_vpn",
-            status="warn" if campus.get("status") != "ok" else (abc.get("status") or "warn"),
-            user_status="need_action",
-            reason_short=campus.get("detail") or abc.get("detail") or "校园 VPN 与 FastABC 可能互相抢路由。",
+            "dorm_vpn", status="warn", user_status="need_action",
+            reason_short=reason_short,
             evidence=[x for x in (campus.get("detail"), abc.get("detail")) if x],
-            next_action="打开校园 VPN，并把 FastABC 保持在代理模式。",
+            next_action=next_action,
+        )
+    else:
+        reason = f"校园 VPN 未连接：{campus.get('detail') or '未检测到 aTrust'}"
+        if abc.get("status") != "ok":
+            reason += f"；FastABC：{abc.get('detail') or '未就绪'}"
+        dorm = _item(
+            "dorm_vpn", status="warn", user_status="need_action",
+            reason_short=reason,
+            evidence=[x for x in (campus.get("detail"), abc.get("detail")) if x],
+            next_action="打开 aTrust 登录校园 VPN；FastABC 保持在代理/规则模式。",
         )
 
     def _lab_unused(key: str, why: str) -> dict:
@@ -606,6 +670,8 @@ def from_snapshot(cfg: dict, snap: dict) -> list[dict]:
     for row in rows:
         row["title"] = LABELS.get(row["key"], row["title"])
         row["label"] = row["title"]
+    if wifi:
+        cafe["title"] = cafe["label"] = "Wi-Fi 上网"
     return rows
 
 
