@@ -41,6 +41,22 @@ class ChatGptCardTest(unittest.TestCase):
         self.assertIn(card["status"], ("err", "off", "warn"))
 
 
+class CampusDirectModeTest(unittest.TestCase):
+    def test_lab_and_proxy_enabled_without_vpn_requirement(self) -> None:
+        cfg = {"lab_services_enabled": True, "campus_direct": True,
+               "need_campus_with_chatgpt": True, "ssh_host": "lab", "codex_enabled": True}
+        self.assertEqual(roles.scope_mode(cfg), "campus_direct")
+        self.assertTrue(roles.want_socks_split(cfg))
+        self.assertFalse(roles.need_campus_with_chatgpt(cfg))
+        self.assertTrue(roles.effective_scope(cfg)["codex"])
+        snap = _snap(chatgpt="ok", baidu="ok")
+        snap["lab"] = True
+        snap["ssh"] = {"status": "ok", "detail": "SSH 可连接"}
+        rows = problems.from_snapshot(cfg, snap)
+        vpn = next(item for item in rows if item["key"] == "dorm_vpn")
+        self.assertFalse(vpn["visible"])
+
+
 class AntigravityCardTest(unittest.TestCase):
     def test_light_check_does_not_claim_antigravity_is_missing(self) -> None:
         snap = _snap(chatgpt="ok", baidu="ok")

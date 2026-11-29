@@ -467,9 +467,12 @@ def _local_status(cfg: dict, log, cap: dict, found, lab: bool) -> dict:
     """Keep the existing ABC / system proxy / VPN decisions in one place."""
     tap = abc_local.tap_up()
     campus_info = cisco.cisco_status()
-    if lab:
+    if lab and not roles.campus_direct(cfg):
         campus = {"status": campus_info.get("status") or "na", "detail": campus_info.get("detail") or ""}
         log("校园 VPN: " + campus["detail"])
+    elif lab:
+        campus = {"status": "na", "detail": "校园网直连实验室，无需校园 VPN"}
+        log(campus["detail"])
     else:
         campus = {"status": "na", "detail": "未启用校园 VPN 检查"}
         log("未启用实验室校园 VPN 检查，跳过 aTrust / SSH 绑定")
@@ -505,15 +508,16 @@ def _local_status(cfg: dict, log, cap: dict, found, lab: bool) -> dict:
         abc = {"status": "off", "detail": "未运行"}
 
     if roles.want_socks_split(cfg) and tap and not cap.get("needs_release"):
+        split_target = "校园网直连实验室" if roles.campus_direct(cfg) else "同时开校园 VPN"
         if socks:
             abc = {
                 "status": "warn",
-                "detail": f"仍开着全局 TAP。请改成规则/代理模式，只用 SOCKS {socks}，才能同时开校园 VPN",
+                "detail": f"仍开着全局 TAP。请改成规则/代理模式，只用 SOCKS {socks}，以便{split_target}",
             }
         else:
             abc = {
                 "status": "warn",
-                "detail": "请把 FastABC 改成规则/代理模式（不要全局 TAP），以便同时开校园 VPN",
+                "detail": f"请把 FastABC 改成规则/代理模式（不要全局 TAP），以便{split_target}",
             }
 
     if (campus_info.get("up") or roles.want_socks_split(cfg)) and tap:
@@ -848,10 +852,10 @@ def _repair_all(cfg: dict, log, current_snap: dict | None = None) -> dict:
         if not lab:
             log("实验室项未启用，跳过 SSH / Cursor / Codex / Y 盘")
     elif ssh.get("status") == "err":
-        if (snap.get("campus") or {}).get("status") != "ok":
+        if roles.need_campus_with_chatgpt(cfg) and (snap.get("campus") or {}).get("status") != "ok":
             log("SSH 不通。宿舍请先打开 aTrust 并登录；ChatGPT 仍走 FastABC。")
         else:
-            log("SSH 不通，跳过 Codex / Y 盘")
+            log("SSH 不通，请检查当前网络、SSH 配置及服务器可达性；跳过 Codex / Y 盘")
         if _broken(cursor):
             log("SSH 不通，Cursor 远程无法修复")
     else:
@@ -898,7 +902,7 @@ def _repair_lab_after_vpn(cfg: dict, log, snap: dict) -> dict:
     if ssh_configured(cfg) and cfg.get("cursor_ssh_enabled", True):
         cursor_ssh.apply_local_settings(cfg, log)
     if ssh.get("status") == "err":
-        log("SSH 仍不通。校园 VPN 连上后可再点修复。ChatGPT 不受影响。")
+        log("SSH 仍不通。请检查当前网络和服务器可达性后再修复。")
         return {"cursor": cursor, "ssh": ssh, "codex": codex, "ydrive": y}
     if _broken(cursor):
         log("—— 修复 Cursor 远程服务 ——")
@@ -973,7 +977,7 @@ def _perform_single_repair(cfg: dict, key: str, log, snap: dict, lab: bool) -> N
         abc_local.repair_abc(cfg, log)
         abc_local.ensure_chatgpt_client(cfg, log)
     elif key in ("ssh", "cursor", "cursor_ssh"):
-        if (snap.get("campus") or {}).get("status") != "ok":
+        if roles.need_campus_with_chatgpt(cfg) and (snap.get("campus") or {}).get("status") != "ok":
             log("SSH 不通时请先打开校园 VPN。ChatGPT 仍走 FastABC。")
             cisco.launch_cisco(log)
         cursor_ssh.repair_cursor(cfg, log)

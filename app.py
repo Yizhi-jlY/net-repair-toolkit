@@ -1079,7 +1079,8 @@ class App(tk.Tk):
         self.btn_settings.pack(side="right")
         scope = tk.Frame(right, bg=BG, highlightbackground=LINE, highlightthickness=1)
         scope.pack(side="right", padx=(0, S(10)))
-        for key, text in (("daily", "日常"), ("wifi", "Wi-Fi 直连"), ("lab", "实验室")):
+        for key, text in (("daily", "日常"), ("wifi", "Wi-Fi 直连"),
+                          ("campus_direct", "校园网 + FastABC"), ("lab", "校外实验室")):
             btn = FlatButton(scope, text, variant="ghost", font=F(12), padx=S(11), pady=S(4),
                              surface=BG, command=lambda k=key: self._set_scope(k))
             btn.pack(side="left", padx=S(2), pady=S(2))
@@ -1361,11 +1362,12 @@ class App(tk.Tk):
         mode = roles.scope_mode(cfg)
         if not self._scope_buttons:
             return
-        for key in ("daily", "wifi", "lab"):
+        for key in ("daily", "wifi", "campus_direct", "lab"):
             self._scope_buttons[key].set_tone(key == mode)
         hints = {
             "wifi": "只用电脑 Wi-Fi 上网，共 1 个检查模块",
             "lab": "网络登录、代理、SSH、Y 盘，共 8 个检查模块",
+            "campus_direct": "校园网直连实验室，FastABC 负责外网",
             "daily": "网络登录与代理检查，共 5 个检查模块",
         }
         self.header_sub.config(text=hints.get(mode, hints["daily"]))
@@ -1378,13 +1380,13 @@ class App(tk.Tk):
         if roles.scope_mode(cfg) == mode:
             return
         cfg["wifi_only"] = mode == "wifi"
-        cfg["lab_services_enabled"] = mode == "lab"
-        if mode != "lab":
-            cfg["need_campus_with_chatgpt"] = False
+        cfg["lab_services_enabled"] = mode in ("lab", "campus_direct")
+        cfg["campus_direct"] = mode == "campus_direct"
+        cfg["need_campus_with_chatgpt"] = mode == "lab"
         save_config(cfg)
         self.cfg = cfg
         self._sync_scope_buttons()
-        names = {"wifi": "Wi-Fi 直连", "lab": "实验室", "daily": "日常"}
+        names = {"wifi": "Wi-Fi 直连", "lab": "校外实验室", "campus_direct": "校园网 + FastABC", "daily": "日常"}
         self.log(f"已切换到{names.get(mode, mode)}模式")
         self.expanded.clear()
         self._run("light", screen=False, silent=True)
@@ -2732,7 +2734,7 @@ class App(tk.Tk):
 
         mode_box = section(
             "上网方式",
-            "顶部「日常 / Wi-Fi 直连 / 实验室」也能切换。Wi-Fi 直连只检查电脑 Wi-Fi 与外网网页，"
+            "顶部可切换日常、Wi-Fi 直连、校园网 + FastABC 和校外实验室。Wi-Fi 直连只检查电脑 Wi-Fi 与外网网页，"
             "不连接 VPN、校园网，也不会启动 FastABC。",
         )
         v_wifi = tk.BooleanVar(value=roles.wifi_only(cfg))
@@ -2764,14 +2766,14 @@ class App(tk.Tk):
             vpn_text = f"已检测到 {vpn.get('client') or '校园 VPN'}：{vpn.get('ip') or ''}".rstrip()
             vpn_fg = GREEN
         elif vpn.get("present"):
-            vpn_text = f"已安装 {vpn.get('client') or '校园 VPN'}，但当前未连接；修复时会帮你打开客户端。"
+            vpn_text = f"已安装 {vpn.get('client') or '校园 VPN'}，但当前未连接；校外模式需要登录。"
             vpn_fg = MUTED
         else:
-            vpn_text = "没检测到 aTrust / Cisco 客户端；连实验室前请先安装并登录校园 VPN。"
+            vpn_text = "未检测到 aTrust / Cisco；校外模式需要校园 VPN，校园网直连不需要。"
             vpn_fg = YELLOW
         tk.Label(lab_detail, text=vpn_text, bg=CARD, fg=vpn_fg, font=F(11),
                  justify="left", anchor="w").pack(fill="x", pady=(0, S(8)))
-        CheckRow(lab_detail, "校园 VPN 与代理", v_split, bg=CARD).pack(fill="x", pady=(0, S(12)))
+        CheckRow(lab_detail, "校外使用校园 VPN 与 FastABC", v_split, bg=CARD).pack(fill="x", pady=(0, S(12)))
         host_hint = "SSH 别名、主机名或 IP（与 ~/.ssh/config 一致）"
         if guessed and not str(cfg.get("ssh_host") or "").strip():
             host_hint = f"本机 ~/.ssh/config 里有 {guessed}。不需要实验室请仍留空。"
@@ -2857,6 +2859,7 @@ class App(tk.Tk):
             new["wifi_only"] = bool(v_wifi.get())
             new["lab_services_enabled"] = bool(v_lab.get()) and not bool(v_wifi.get())
             new["need_campus_with_chatgpt"] = bool(v_split.get()) and bool(v_lab.get()) and not bool(v_wifi.get())
+            new["campus_direct"] = bool(v_lab.get()) and not bool(v_split.get()) and not bool(v_wifi.get())
             new["chatgpt_desktop_enabled"] = bool(v_gpt.get())
             new["antigravity_enabled"] = bool(v_ag.get())
             new["codex_enabled"] = bool(v_codex.get()) and bool(v_lab.get())

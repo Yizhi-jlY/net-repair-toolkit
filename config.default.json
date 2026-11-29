@@ -14,6 +14,7 @@
   "profile": "auto",
   "wifi_only": false,
   "lab_services_enabled": false,
+  "campus_direct": false,
   "need_campus_with_chatgpt": false,
   "chatgpt_desktop_enabled": true,
   "antigravity_enabled": true

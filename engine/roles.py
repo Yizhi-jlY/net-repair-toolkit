@@ -76,7 +76,14 @@ def wifi_only(cfg: dict | None = None) -> bool:
 def scope_mode(cfg: dict | None = None) -> str:
     if wifi_only(cfg):
         return "wifi"
+    if campus_direct(cfg):
+        return "campus_direct"
     return "lab" if lab_services_enabled(cfg) else "daily"
+
+
+def campus_direct(cfg: dict | None = None) -> bool:
+    cfg = cfg or {}
+    return bool(cfg.get("campus_direct")) and lab_services_enabled(cfg)
 
 
 def lab_services_enabled(cfg: dict | None = None) -> bool:
@@ -95,7 +102,7 @@ def lab_services_enabled(cfg: dict | None = None) -> bool:
 
 def need_campus_with_chatgpt(cfg: dict | None = None) -> bool:
     cfg = cfg or {}
-    if not lab_services_enabled(cfg):
+    if not lab_services_enabled(cfg) or campus_direct(cfg):
         return False
     if "need_campus_with_chatgpt" in cfg:
         return bool(cfg.get("need_campus_with_chatgpt"))
@@ -123,6 +130,8 @@ def detect_profile(cfg: dict | None = None) -> str:
         return "wifi"
     if not lab_services_enabled(cfg):
         return "classmate"
+    if campus_direct(cfg):
+        return "campus"
     if need_campus_with_chatgpt(cfg):
         return "dorm"
     info = cisco_status()
@@ -149,6 +158,8 @@ def profile_hint_text(cfg: dict | None = None) -> str:
     if wifi_only(cfg):
         return "Wi-Fi 直连：只检查电脑 Wi-Fi 与外网网页，不接 VPN、校园网或加速器。"
     if lab_services_enabled(cfg):
+        if campus_direct(cfg):
+            return "校园网直连实验室，FastABC 提供外网代理。"
         return "已启用实验室服务。首页按当前网络决定先修什么。"
     return "日常上网：检查网页登录、FastABC 和 ChatGPT。"
 
@@ -156,6 +167,8 @@ def profile_hint_text(cfg: dict | None = None) -> str:
 def scope_label(cfg: dict | None = None) -> str:
     if wifi_only(cfg):
         return "Wi-Fi 直连"
+    if campus_direct(cfg):
+        return "校园网 + FastABC"
     if lab_services_enabled(cfg):
         return "实验室服务已启用"
     return "日常上网"
@@ -174,7 +187,7 @@ def cafe_mode(cfg: dict | None = None) -> bool:
 def want_socks_split(cfg: dict | None = None) -> bool:
     if wifi_only(cfg):
         return False
-    if need_campus_with_chatgpt(cfg):
+    if campus_direct(cfg) or need_campus_with_chatgpt(cfg):
         return True
     try:
         from .captive import last

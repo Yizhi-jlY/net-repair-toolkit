@@ -28,6 +28,7 @@ DEFAULT_CONFIG = {
     "cursor_ssh_enabled": True,
     "profile": "auto",
     "wifi_only": False,
+    "campus_direct": False,
     "antigravity_enabled": True,
 }
 

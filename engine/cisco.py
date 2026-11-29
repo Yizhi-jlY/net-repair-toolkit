@@ -182,6 +182,8 @@ def ssh_bind_ip(cfg: dict | None = None) -> str:
     adaptive = configured.lower() in ("", "0.0.0.0", "auto", "自适应")
     if not adaptive:
         return configured
+    if (cfg or {}).get("campus_direct") and (cfg or {}).get("lab_services_enabled") and not (cfg or {}).get("wifi_only"):
+        return "0.0.0.0"
     info = cisco_status()
     if info.get("up") and info.get("ip"):
         return str(info["ip"])

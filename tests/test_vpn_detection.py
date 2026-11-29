@@ -66,6 +66,11 @@ class VpnDetectionTests(unittest.TestCase):
 
 
 class VpnBindTests(unittest.TestCase):
+    def test_campus_direct_does_not_bind_detected_vpn(self) -> None:
+        cfg = {"campus_direct": True, "lab_services_enabled": True, "bind_address": "auto"}
+        with patch.object(cisco, "cisco_status", return_value={"up": True, "ip": "172.22.142.205"}):
+            self.assertEqual(cisco.ssh_bind_ip(cfg), "0.0.0.0")
+
     def test_adaptive_bind_uses_atrust_address(self) -> None:
         info = {"up": True, "ip": "172.22.142.205", "provider": "atrust"}
         with patch.object(cisco, "cisco_status", return_value=info):
