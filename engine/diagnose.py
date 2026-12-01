@@ -81,6 +81,10 @@ def _codex_status(cfg: dict) -> dict:
         }
     if raw in ("healthy", "ok"):
         probes = data.get("remote_probes")
+        all_401 = (
+            isinstance(probes, dict) and bool(probes)
+            and all((p or {}).get("http_status") == 401 for p in probes.values())
+        )
         return {
             "status": "ok",
             "detail": f"端口 {used} 网络链路正常（HTTPS 探测通过）",
@@ -88,6 +92,11 @@ def _codex_status(cfg: dict) -> dict:
             "transport_only": True,
             "login_verified": False,
             "monitor_note": (
+                "所有探测都返回 401：这只证明传输层可达，且本次探测未验证登录凭证。"
+                "若 Codex 实际报 401 Unauthorized / invalid_api_key，说明服务器上的登录凭证已失效，"
+                "请在服务器运行 . ~/.config/codex-network/env.sh && codex login --device-auth 重新登录；"
+                "隧道修复无法解决账号问题。"
+                if all_401 else
                 "当前监控未提供独立登录服务探测；这不是网络故障，不影响已有 Codex 会话，"
                 "可在任务结束后按需更新监控。"
                 if not isinstance(probes, dict) or "login" not in probes else

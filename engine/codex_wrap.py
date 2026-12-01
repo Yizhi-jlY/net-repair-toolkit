@@ -262,14 +262,24 @@ def _codex_cmd(mode: str, conf: Path) -> list[str]:
 
 def _force_kill_store(host: str, port: int, log) -> None:
     root = Path(os.environ.get("LOCALAPPDATA", "")) / "CodexNetwork" / f"{host}-{port}"
-    pid = 0
+    watcher_pid = 0
+    tunnel_pid = 0
     try:
-        pid = int(json.loads((root / "status.json").read_text(encoding="utf-8")).get("watcher_pid") or 0)
+        data = json.loads((root / "status.json").read_text(encoding="utf-8"))
+        watcher_pid = int(data.get("watcher_pid") or 0)
+        tunnel_pid = int(data.get("tunnel_pid") or 0)
     except (OSError, ValueError, TypeError):
-        pid = 0
-    if pid:
-        run(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=10)
-        log(f"已强制结束 Codex 监控 PID {pid}（{host}-{port}）")
+        watcher_pid = 0
+        tunnel_pid = 0
+    # A dead watcher can leave its ssh tunnel orphaned; that orphan keeps the
+    # remote listen port bound and blocks later reverse tunnels on the same port.
+    for pid in (watcher_pid, tunnel_pid):
+        if pid:
+            run(["taskkill", "/PID", str(pid), "/T", "/F"], timeout=10)
+    if watcher_pid:
+        log(f"已强制结束 Codex 监控 PID {watcher_pid}（{host}-{port}）")
+    if tunnel_pid:
+        log(f"已强制结束遗留 SSH 隧道 PID {tunnel_pid}（{host}-{port}）")
     try:
         (root / "stop.request").touch()
     except OSError:

@@ -451,12 +451,19 @@ def watch(cfg, store):
                     # A single endpoint timing out is common on flaky nodes; keep the
                     # tunnel healthy unless most probes fail.
                     status = 'healthy' if usable_count * 2 >= len(remote) else 'degraded'
+                    all_401 = all(p['http_status'] == 401 for p in remote.values())
+                    note = ('HTTPS transport probes passed; these checks do not run Codex inference.'
+                            if status == 'healthy' else
+                            'Some anonymous probes failed (403/407/429/5xx); this does not alone prove signed-in Codex fails.')
+                    if all_401:
+                        note += (' All probes returned 401: transport only. If Codex itself reports '
+                                 '401 Unauthorized / invalid_api_key, the server credential expired; '
+                                 're-login on the server with ". ~/.config/codex-network/env.sh && '
+                                 'codex login --device-auth". Tunnel repair cannot fix account auth.')
                     store.write(status=status, watcher_pid=os.getpid(), token=token, tunnel_pid=tunnel.pid,
                                 proxy=selected, remote_proxy=f'{parsed.scheme}://127.0.0.1:{cfg["remote_port"]}',
                                 local_probes=local, remote_probes=remote, runtime=runtime,
-                                note=('HTTPS transport probes passed; these checks do not run Codex inference.'
-                                      if status == 'healthy' else
-                                      'Some anonymous probes failed (403/407/429/5xx); this does not alone prove signed-in Codex fails.'))
+                                note=note)
                     if old.get('status') != status or old.get('proxy') != selected:
                         store.log(status + ': ' + describe(remote))
                     failures = 0
