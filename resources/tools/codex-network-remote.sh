@@ -13,7 +13,9 @@ python3 - "$mode" "$port" "$scheme" <<'PY'
 import datetime
 import hashlib
 import json
+import os
 import pathlib
+import re
 import sys
 
 mode, port, scheme = sys.argv[1:]
@@ -66,6 +68,56 @@ contents = {p: strip_block(p.read_text(encoding='utf-8') if p.exists() else '') 
 created_file = directory / 'created-files.json'
 created = json.loads(created_file.read_text()) if created_file.exists() else []
 
+# Codex loads CODEX_HOME/.env and overrides the inherited environment with it.
+# A .env that pins a loopback proxy port goes stale whenever the adaptive port
+# changes, silently breaking every Codex session. Comment out pins that no
+# longer match the current tunnel port; the env.sh hook stays authoritative.
+PROXY_PIN = re.compile(
+    r'^\s*(?:export\s+)?[A-Za-z_]*'
+    r'(?:https?_proxy|all_proxy|wss?_proxy)[A-Za-z_]*'
+    r'\s*=\s*["\']?[A-Za-z0-9]+://127\.0\.0\.1:(\d+)["\']?\s*(?:#.*)?$',
+    re.IGNORECASE)
+
+def sanitize_env_files():
+    candidates = [home / '.codex' / '.env']
+    custom = os.environ.get('CODEX_HOME')
+    if custom:
+        candidates.append(pathlib.Path(custom) / '.env')
+    for pattern in ('codex-home*/.env', '*/codex-home*/.env'):
+        candidates.extend(home.glob(pattern))
+    seen = set()
+    for path in candidates:
+        if str(path) in seen or path.is_symlink() or not path.is_file():
+            continue
+        seen.add(str(path))
+        try:
+            lines = path.read_text(encoding='utf-8').splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        out = []
+        changed = False
+        for line in lines:
+            match = PROXY_PIN.match(line)
+            if match and match.group(1) != port and not line.lstrip().startswith('#'):
+                changed = True
+                out.append('# disabled by codex-network.py ' + stamp
+                           + ': stale pinned proxy port ' + match.group(1)
+                           + '; adaptive proxy comes from ~/.config/codex-network/env.sh')
+                out.append('# ' + line)
+            else:
+                out.append(line)
+        if not changed:
+            continue
+        tag = hashlib.sha256(str(path).encode()).hexdigest()[:8]
+        backup = directory / ('backup-' + path.name + '-' + tag + '-' + stamp)
+        backup.write_bytes(path.read_bytes())
+        backup.chmod(0o600)
+        temp = path.with_name(path.name + '.codex-network.tmp')
+        temp.write_text('\n'.join(out) + '\n', encoding='utf-8')
+        temp.chmod(path.stat().st_mode & 0o777)
+        temp.replace(path)
+        print('CODEX_ENV_SANITIZED ' + str(path))
+
 if mode == 'install':
     env = '''# Managed by codex-network.py
 # Clear only proxy values previously exported by this tool, including inherited tmux values.
@@ -115,6 +167,7 @@ fi
         update(path, updated)
     created_file.write_text(json.dumps(created))
     created_file.chmod(0o600)
+    sanitize_env_files()
     print('REMOTE_CONFIG_INSTALLED port=' + port + ' scheme=' + scheme)
 elif mode == 'uninstall':
     for path, content in contents.items():

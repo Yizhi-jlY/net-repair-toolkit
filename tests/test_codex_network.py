@@ -111,5 +111,41 @@ class CodexNetworkTests(unittest.TestCase):
             self.assertFalse((home / '.bashrc').exists())
 
 
+    def test_installer_sanitizes_stale_env_proxy_pins(self):
+        source = (SCRIPT.parent / 'tools/codex-network-remote.sh').read_text(encoding='utf-8')
+        body = source.split("<<'PY'\n", 1)[1].rsplit('\nPY', 1)[0]
+        with tempfile.TemporaryDirectory() as folder:
+            home = Path(folder)
+            codex_env = home / 'local' / 'codex-home-mathlf2-online'
+            codex_env.mkdir(parents=True)
+            stale = codex_env / '.env'
+            original = (
+                'HTTP_PROXY=http://127.0.0.1:17990\n'
+                'https_proxy="socks5h://127.0.0.1:17990"\n'
+                'all_proxy=http://127.0.0.1:17992\n'
+                '# all_proxy=http://127.0.0.1:17000\n'
+                'NO_PROXY=localhost,127.0.0.1,::1\n'
+                'MODEL=gpt-6-luna\n'
+            )
+            stale.write_text(original, encoding='utf-8')
+            with patch.object(Path, 'home', return_value=home), \
+                 patch.object(os, 'environ', {}), \
+                 patch.object(network.sys, 'argv', ['installer', 'install', '17992', 'http']):
+                exec(compile(body, 'remote_installer', 'exec'), {})
+            text = stale.read_text(encoding='utf-8')
+            active = [line for line in text.splitlines() if not line.lstrip().startswith('#')]
+            self.assertFalse([line for line in active if '17990' in line])
+            self.assertTrue([line for line in text.splitlines() if 'stale pinned proxy port 17990' in line])
+            # Pins matching the current tunnel port stay untouched.
+            self.assertIn('all_proxy=http://127.0.0.1:17992', active)
+            # Pre-commented lines and unrelated settings are preserved.
+            self.assertIn('# all_proxy=http://127.0.0.1:17000', text)
+            self.assertIn('NO_PROXY=localhost,127.0.0.1,::1', active)
+            self.assertIn('MODEL=gpt-6-luna', active)
+            backups = list((home / '.config/codex-network').glob('backup-.env-*'))
+            self.assertEqual(len(backups), 1)
+            self.assertEqual(backups[0].read_text(encoding='utf-8'), original)
+
+
 if __name__ == '__main__':
     unittest.main()
