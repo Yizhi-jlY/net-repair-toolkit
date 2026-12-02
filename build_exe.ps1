@@ -20,9 +20,39 @@ foreach ($item in $RunningTools) {
   Write-Host "Closing running toolkit EXE: $($item.ExecutablePath)"
   try { [void]$process.CloseMainWindow() } catch {}
   try { $process.WaitForExit(8000) | Out-Null } catch {}
-  if (-not $process.HasExited) {
+  # The process can exit between the wait above and the checks below; treat an
+  # already-exited process as closed instead of failing the whole build.
+  $process.Refresh()
+  if ($process.HasExited) { continue }
+  try {
     Stop-Process -Id $item.ProcessId -ErrorAction Stop
-    Wait-Process -Id $item.ProcessId -Timeout 10 -ErrorAction Stop
+    Wait-Process -Id $item.ProcessId -Timeout 10 -ErrorAction SilentlyContinue
+  } catch {
+    # Stop-Process throws only when the close genuinely failed; an exit during
+    # the race window surfaces here as a missing process, which is fine.
+  }
+  if (Get-Process -Id $item.ProcessId -ErrorAction SilentlyContinue) {
+    throw "无法关闭正在运行的网络检修工具：$($item.ExecutablePath)"
+  }
+}
+
+# Closing the toolkit leaves its ssh -R tunnels orphaned; they keep holding the
+# remote listen ports and force the next repair onto a new port. Kill only the
+# tunnels recorded in the watchdog stores, and only if they are ssh processes.
+$storeRoot = Join-Path $env:LOCALAPPDATA 'CodexNetwork'
+if (Test-Path -LiteralPath $storeRoot) {
+  Get-ChildItem -LiteralPath $storeRoot -Directory | ForEach-Object {
+    $statusFile = Join-Path $_.FullName 'status.json'
+    if (-not (Test-Path -LiteralPath $statusFile)) { return }
+    try {
+      $tunnelPid = (Get-Content -LiteralPath $statusFile -Raw | ConvertFrom-Json).tunnel_pid
+      if (-not $tunnelPid) { return }
+      $tunnel = Get-Process -Id $tunnelPid -ErrorAction SilentlyContinue
+      if ($tunnel -and $tunnel.ProcessName -eq 'ssh') {
+        Stop-Process -Id $tunnelPid -Force -Confirm:$false
+        Write-Host "Stopped orphaned tunnel from store $($_.Name): ssh PID $tunnelPid"
+      }
+    } catch {}
   }
 }
 $py = 'C:\Users\yjl18\AppData\Local\Programs\Python\Python313\python.exe'

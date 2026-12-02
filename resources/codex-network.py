@@ -469,13 +469,20 @@ def watch(cfg, store):
                     failures = 0
                     next_retry = time.monotonic() + cfg['interval_seconds']
                 except (OSError, RuntimeError, subprocess.TimeoutExpired) as exc:
-                    terminate_owned(tunnel)
-                    tunnel = None
+                    # A probe or proxy blip does not invalidate an established
+                    # tunnel. Keep it so Codex sessions keep their listener and
+                    # recover as soon as the local proxy returns; the next
+                    # healthy cycle reuses it unless the target changed. A
+                    # genuinely broken tunnel is rebuilt after repeated failures.
                     failures += 1
+                    if failures >= 3 and tunnel is not None:
+                        terminate_owned(tunnel)
+                        tunnel = None
+                        store.log('连续探测失败，已停止旧隧道；下次循环将重新建立')
                     message = str(exc)
                     store.write(status='error', watcher_pid=os.getpid(), token=token, proxy=selected, error=message)
                     store.log(message)
-                    next_retry = time.monotonic() + min(60, 5 * 2 ** min(failures - 1, 4))
+                    next_retry = time.monotonic() + min(30, 5 * 2 ** min(failures - 1, 3))
                 time.sleep(1)
         finally:
             terminate_owned(tunnel)
@@ -753,6 +760,13 @@ def main(argv=None):
 
 
 if __name__ == '__main__':
+    # A --windowed frozen exe has no console: sys.stdout/stderr are None and
+    # print() would raise AttributeError, aborting repair/status flows right
+    # after the watchdog child is spawned.
+    if sys.stdout is None:
+        sys.stdout = open(os.devnull, 'w', encoding='utf-8')
+    if sys.stderr is None:
+        sys.stderr = open(os.devnull, 'w', encoding='utf-8')
     try:
         raise SystemExit(main())
     except (OSError, ValueError, KeyError, RuntimeError, subprocess.TimeoutExpired) as error:
